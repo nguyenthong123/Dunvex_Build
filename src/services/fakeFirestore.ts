@@ -10,6 +10,13 @@ import { ramStore, type QueryFilter } from './ramStore';
 import { localDb } from './localDb/localDatabase';
 import { syncEngine } from './syncEngine';
 import { isAndroidNativeApp, isNativeApp } from '../utils/platform';
+import {
+  getCurrentSessionUser,
+  getSessionToken,
+  getSQLiteSessionGeneration,
+  onSQLiteAuthStateChanged,
+} from './sqliteSession';
+import { markPendingActionSubmitted, savePendingBatchOperations } from './actionIdempotency';
 
 // ─── Fake Firestore Instance ────────────────────────────────
 
@@ -179,13 +186,43 @@ function serializeValue(v: unknown): string {
 /**
  * Ensure collection is populated in RAM from Local DB or Remote
  */
-const windowsCollectionLoads = new Map<string, Promise<void>>();
+const pendingCollectionLoads = new Map<string, Promise<void>>();
+
+interface CollectionLoadContext {
+  ownerId: string;
+  uid: string;
+  generation: number;
+}
+
+function getCollectionLoadContext(): CollectionLoadContext {
+  const user = getCurrentSessionUser();
+  const ownerId = user?.ownerId || user?.uid ||
+    (typeof localStorage !== 'undefined' ? localStorage.getItem('dunvex_owner_id') || '' : '');
+  return { ownerId, uid: user?.uid || '', generation: getSQLiteSessionGeneration() };
+}
+
+function isCurrentCollectionLoad(context: CollectionLoadContext): boolean {
+  const current = getCollectionLoadContext();
+  return current.ownerId === context.ownerId &&
+    current.uid === context.uid &&
+    current.generation === context.generation;
+}
+
+class StaleSessionReadError extends Error {
+  constructor() {
+    super('Kết quả đọc thuộc phiên đăng nhập đã thay đổi.');
+    this.name = 'StaleSessionReadError';
+  }
+}
 
 function isWindowsNativeApp(): boolean {
   return typeof window !== 'undefined' && (window as any).chrome?.webview !== undefined;
 }
 
-async function loadCollectionIntoRAM(collectionName: string): Promise<void> {
+async function loadCollectionIntoRAM(
+  collectionName: string,
+  context: CollectionLoadContext,
+): Promise<void> {
   if (ramStore.isCollectionInitialized(collectionName)) {
     return;
   }
@@ -193,6 +230,7 @@ async function loadCollectionIntoRAM(collectionName: string): Promise<void> {
   // 1. Trên Native Apps: Thử tải từ Local DB (Mac SSD / SQLite cục bộ) để hiển thị tức thì 0ms offline
   if (isNativeApp()) {
     const localDocs = await localDb.getAllDocs(collectionName);
+    if (!isCurrentCollectionLoad(context)) return;
     if (localDocs && localDocs.length > 0) {
       ramStore.loadDocuments(collectionName, localDocs, true);
       if (isOnline() && !isAndroidNativeApp() && !isWindowsNativeApp()) {
@@ -202,21 +240,56 @@ async function loadCollectionIntoRAM(collectionName: string): Promise<void> {
     }
   }
 
-  // 2. Trên Web (hoặc Native App chưa có dữ liệu offline): Tải trực tiếp từ VPS SQLite
+  // 2. Trên Web (hoặc Native App chưa có dữ liệu offline): Tải trực tiếp từ VPS SQLite (kèm retry 1 lần nếu lỗi mạng tạm thời)
+  const isNetworkError = (err: any) => {
+    const msg = String(err?.message || '').toLowerCase();
+    return err?.name === 'AbortError' ||
+      msg.includes('fetch') ||
+      msg.includes('network') ||
+      err?.code === 'ECONNRESET' ||
+      err?.code === 'ETIMEDOUT' ||
+      err?.code === 'ENOTFOUND';
+  };
+
+  const fetchWithRetry = async (): Promise<any[]> => {
+    try {
+      return await api.getCollection(collectionName, { limit: 10000 });
+    } catch (err) {
+      if (!isNativeApp() && isNetworkError(err)) {
+        await new Promise((r) => setTimeout(r, 1000));
+        return await api.getCollection(collectionName, { limit: 10000 });
+      }
+      throw err;
+    }
+  };
+
   try {
-    const remoteDocs = await api.getCollection(collectionName, { limit: 10000 });
+    const mergeGuards = isNativeApp()
+      ? await localDb.captureRemoteMergeGuards([collectionName], context.ownerId)
+      : undefined;
+    const remoteDocs = await fetchWithRetry();
+    if (!isCurrentCollectionLoad(context)) return;
     if (remoteDocs && remoteDocs.length > 0) {
-      ramStore.loadDocuments(collectionName, remoteDocs, true);
-      // Chỉ ghi vào localDb nếu đang chạy Native App
       if (isNativeApp()) {
-        for (const d of remoteDocs) {
-          if (d && d.id) {
-            localDb.saveDoc(collectionName, d.id, d, 1).catch(() => {});
-          }
-        }
+        await localDb.upsertRemoteChanges(
+          { [collectionName]: remoteDocs },
+          context.ownerId,
+          mergeGuards,
+        );
+        if (!isCurrentCollectionLoad(context)) return;
+        const persistedDocs = await localDb.getAllDocs(collectionName);
+        if (!isCurrentCollectionLoad(context)) return;
+        ramStore.loadDocuments(collectionName, persistedDocs, true);
+      } else {
+        ramStore.loadDocuments(collectionName, remoteDocs, true);
       }
     } else {
-      ramStore.markCollectionInitialized(collectionName);
+      // Khi tải trên Web, nếu api.getCollection trả về mảng rỗng trong lúc chưa có ownerId/token hợp lệ thì KHÔNG được khóa chết markCollectionInitialized(collectionName)
+      const ownerId = typeof localStorage !== 'undefined' ? localStorage.getItem('dunvex_owner_id') : '';
+      const token = getSessionToken();
+      if (isNativeApp() || (ownerId && token)) {
+        ramStore.markCollectionInitialized(collectionName);
+      }
     }
   } catch (err) {
     console.error(`Failed to load collection ${collectionName} from VPS:`, err);
@@ -224,24 +297,30 @@ async function loadCollectionIntoRAM(collectionName: string): Promise<void> {
   }
 }
 
-async function ensureCollectionInRAM(collectionName: string): Promise<void> {
-  if (ramStore.isCollectionInitialized(collectionName) || !isNativeApp() || !isWindowsNativeApp()) {
-    await loadCollectionIntoRAM(collectionName);
-    return;
+async function ensureCollectionInRAM(
+  collectionName: string,
+  context: CollectionLoadContext = getCollectionLoadContext(),
+): Promise<void> {
+  if (ramStore.isCollectionInitialized(collectionName)) {
+    const hasForeignOwner = Array.from(ramStore.getCollectionMap(collectionName).values())
+      .some((document) => document.ownerId && document.ownerId !== context.ownerId);
+    if (!hasForeignOwner) return;
+    ramStore.clear();
   }
 
-  const pendingLoad = windowsCollectionLoads.get(collectionName);
+  const loadKey = `${context.ownerId}:${context.generation}:${collectionName}`;
+  const pendingLoad = pendingCollectionLoads.get(loadKey);
   if (pendingLoad) {
     await pendingLoad;
     return;
   }
 
-  const load = loadCollectionIntoRAM(collectionName).finally(() => {
-    if (windowsCollectionLoads.get(collectionName) === load) {
-      windowsCollectionLoads.delete(collectionName);
+  const load = loadCollectionIntoRAM(collectionName, context).finally(() => {
+    if (pendingCollectionLoads.get(loadKey) === load) {
+      pendingCollectionLoads.delete(loadKey);
     }
   });
-  windowsCollectionLoads.set(collectionName, load);
+  pendingCollectionLoads.set(loadKey, load);
   await load;
 }
 
@@ -249,16 +328,26 @@ async function ensureCollectionInRAM(collectionName: string): Promise<void> {
  * Force refresh a collection directly from VPS SQLite (cực kỳ hữu ích cho Web khi cần làm mới ngay)
  */
 export async function refreshCollection(collectionName: string): Promise<void> {
+  const context = getCollectionLoadContext();
   try {
+    const mergeGuards = isNativeApp()
+      ? await localDb.captureRemoteMergeGuards([collectionName], context.ownerId)
+      : undefined;
     const remoteDocs = await api.getCollection(collectionName, { limit: 10000 });
     if (remoteDocs) {
-      ramStore.loadDocuments(collectionName, remoteDocs, true);
       if (isNativeApp()) {
-        for (const d of remoteDocs) {
-          if (d && d.id) {
-            localDb.saveDoc(collectionName, d.id, d, 1).catch(() => {});
-          }
-        }
+        if (!isCurrentCollectionLoad(context)) return;
+        await localDb.upsertRemoteChanges(
+          { [collectionName]: remoteDocs },
+          context.ownerId,
+          mergeGuards,
+        );
+        if (!isCurrentCollectionLoad(context)) return;
+        const localDocs = await localDb.getAllDocs(collectionName);
+        if (!isCurrentCollectionLoad(context)) return;
+        ramStore.loadDocuments(collectionName, localDocs, true);
+      } else {
+        ramStore.loadDocuments(collectionName, remoteDocs, true);
       }
     }
   } catch (err) {
@@ -274,6 +363,7 @@ if (typeof window !== 'undefined') {
   window.addEventListener('collection_changed', (e: any) => {
     const col = e.detail?.collection;
     if (!col || !ramStore.isCollectionInitialized(col)) return;
+    if (isNativeApp() && ['local', 'sync'].includes(e.detail?.source)) return;
 
     if (refreshTimeouts.has(col)) {
       clearTimeout(refreshTimeouts.get(col));
@@ -288,12 +378,20 @@ if (typeof window !== 'undefined') {
 
 // ─── Data Operations ────────────────────────────────────────
 
-export async function getDocs(queryOrCollection: FakeQuery | FakeCollectionRef): Promise<FakeQuerySnapshot> {
+export async function getDocs(
+  queryOrCollection: FakeQuery | FakeCollectionRef,
+  context: CollectionLoadContext = getCollectionLoadContext(),
+): Promise<FakeQuerySnapshot> {
   const collectionName = queryOrCollection instanceof FakeQuery
     ? queryOrCollection._collectionName
     : queryOrCollection.id;
 
-  await ensureCollectionInRAM(collectionName);
+  await ensureCollectionInRAM(collectionName, context);
+  if (!isCurrentCollectionLoad(context)) {
+    context = getCollectionLoadContext();
+    await ensureCollectionInRAM(collectionName, context);
+    if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+  }
 
   let filters: QueryFilter[] = [];
   let orderByField: string | null = null;
@@ -352,27 +450,55 @@ export async function getCollectionStats(queryOrCollection: FakeQuery | FakeColl
   return ramStore.getStats(collectionName, { filters, searchKeyword });
 }
 
-export async function getDoc(docRef: FakeDocRef): Promise<FakeDocSnapshot> {
+export async function getDoc(
+  docRef: FakeDocRef,
+  context: CollectionLoadContext = getCollectionLoadContext(),
+): Promise<FakeDocSnapshot> {
   const parts = docRef.path.split('/');
   const collectionName = parts[0];
   const docId = parts[1];
 
   let data = ramStore.getDocument(collectionName, docId);
-  if (!data) {
+  if (data?.ownerId && data.ownerId !== context.ownerId) data = null;
+  if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+  if (!data && isNativeApp()) {
     data = await localDb.getDoc(collectionName, docId);
+    if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+    if (data?.ownerId && data.ownerId !== context.ownerId) data = null;
   }
   if (!data) {
+    const mergeGuards = isNativeApp()
+      ? await localDb.captureRemoteMergeGuards([collectionName], context.ownerId)
+      : undefined;
+    if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+    let remoteData: any | null;
     try {
-      data = await api.getDocument(collectionName, docId);
-      if (data) {
+      remoteData = await api.getDocument(collectionName, docId);
+    } catch (error) {
+      if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+      throw error;
+    }
+    if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+    data = remoteData;
+    if (data) {
+      if (data.ownerId && data.ownerId !== context.ownerId) {
+        data = null;
+      } else if (isNativeApp()) {
+        await localDb.upsertRemoteChanges(
+          { [collectionName]: [data] },
+          context.ownerId,
+          mergeGuards,
+        );
+        if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+        data = await localDb.getDoc(collectionName, docId);
+        if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
+      } else {
         ramStore.setDocument(collectionName, docId, data);
-        localDb.saveDoc(collectionName, docId, data, 1).catch(() => {});
       }
-    } catch {
-      data = null;
     }
   }
 
+  if (!isCurrentCollectionLoad(context)) throw new StaleSessionReadError();
   return new FakeDocSnapshot(collectionName, docId, data);
 }
 
@@ -428,6 +554,7 @@ export async function addDoc(collectionRef: FakeCollectionRef, data: Record<stri
   const collectionName = collectionRef.id;
   const id = generateRandomId();
   const fullDoc = { ...data, id, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  let localMutationVersion: string | undefined;
 
   // 1. Update RAM immediately (0ms UI latency)
   ramStore.setDocument(collectionName, id, fullDoc);
@@ -435,7 +562,7 @@ export async function addDoc(collectionRef: FakeCollectionRef, data: Record<stri
   // 2. Persist to Local DB / Native SQLite (chỉ trên Native App để hỗ trợ offline)
   if (isNativeApp()) {
     try {
-      await localDb.saveDoc(collectionName, id, fullDoc, 0);
+      localMutationVersion = await localDb.saveDoc(collectionName, id, fullDoc, 0);
     } catch (error) {
       restoreRamDocument(collectionName, id, null);
       throw error;
@@ -454,7 +581,9 @@ export async function addDoc(collectionRef: FakeCollectionRef, data: Record<stri
     try {
       await api.createDocument(collectionName, { ...fullDoc, id });
       if (isNativeApp()) {
-        await localDb.markAsSynced(collectionName, [id]);
+        if (localMutationVersion) {
+          await localDb.markAsSynced(collectionName, [id], undefined, { [id]: localMutationVersion });
+        }
         void syncEngine.updatePendingCount();
       }
     } catch (err) {
@@ -479,15 +608,18 @@ export async function setDoc(docRef: FakeDocRef, data: Record<string, unknown>, 
   const merged = options?.merge ? { ...existing, ...data, id: docId, updatedAt: new Date().toISOString() } : { ...data, id: docId, updatedAt: new Date().toISOString() };
 
   ramStore.setDocument(collectionName, docId, merged);
+  let localMutationVersion: string | undefined;
   if (isNativeApp()) {
-    await localDb.saveDoc(collectionName, docId, merged, 0);
+    localMutationVersion = await localDb.saveDoc(collectionName, docId, merged, 0);
     syncEngine.triggerSyncOnMutation();
   }
   if (isOnline()) {
     try {
       await api.setDocument(collectionName, docId, merged);
       if (isNativeApp()) {
-        await localDb.markAsSynced(collectionName, [docId]);
+        if (localMutationVersion) {
+          await localDb.markAsSynced(collectionName, [docId], undefined, { [docId]: localMutationVersion });
+        }
         void syncEngine.updatePendingCount();
       }
     } catch (err) {
@@ -509,15 +641,18 @@ export async function updateDoc(docRef: FakeDocRef, data: Record<string, unknown
 
   ramStore.updateDocument(collectionName, docId, { ...data, updatedAt: new Date().toISOString() });
   const updated = ramStore.getDocument(collectionName, docId) || { ...data, id: docId };
+  let localMutationVersion: string | undefined;
   if (isNativeApp()) {
-    await localDb.saveDoc(collectionName, docId, updated, 0);
+    localMutationVersion = await localDb.saveDoc(collectionName, docId, updated, 0);
     syncEngine.triggerSyncOnMutation();
   }
   if (isOnline()) {
     try {
       await api.updateDocument(collectionName, docId, data);
       if (isNativeApp()) {
-        await localDb.markAsSynced(collectionName, [docId]);
+        if (localMutationVersion) {
+          await localDb.markAsSynced(collectionName, [docId], undefined, { [docId]: localMutationVersion });
+        }
         void syncEngine.updatePendingCount();
       }
     } catch (err) {
@@ -557,9 +692,19 @@ export async function deleteDoc(docRef: FakeDocRef): Promise<void> {
   }
 }
 
-export async function runTransaction<T = void>(dbRef: FakeFirestore, fn: (transaction: any) => Promise<T>): Promise<T> {
-  const ops: Array<{ collection: string; id: string; data: any; type: 'create' | 'update' | 'delete' }> = [];
-  const localWrites: Promise<unknown>[] = [];
+export async function runTransaction<T = void>(
+  dbRef: FakeFirestore,
+  fn: (transaction: any) => Promise<T>,
+  txOptions?: { idempotencyKey?: string; pendingScope?: string },
+): Promise<T> {
+  const ops: Array<{
+    collection: string;
+    id: string;
+    data: any;
+    type: 'create' | 'update' | 'delete';
+    precondition?: api.BatchWritePrecondition;
+  }> = [];
+  const native = isNativeApp();
   const previousDocuments = new Map<string, { collection: string; id: string; data: any | null }>();
   const rememberDocument = (collectionName: string, id: string) => {
     const key = `${collectionName}:${id}`;
@@ -585,31 +730,27 @@ export async function runTransaction<T = void>(dbRef: FakeFirestore, fn: (transa
       const parts = docRef.path.split('/');
       rememberDocument(parts[0], parts[1]);
       ops.push({ type: 'create', collection: parts[0], id: parts[1], data });
-      ramStore.setDocument(parts[0], parts[1], data);
-      if (isNativeApp()) {
-        localWrites.push(localDb.saveDoc(parts[0], parts[1], data, 0));
-      }
+      if (!native) ramStore.setDocument(parts[0], parts[1], data);
       return tx;
     },
-    update: (docRef: FakeDocRef, data: any) => {
+    update: (docRef: FakeDocRef, data: any, updateOptions?: { precondition?: api.BatchWritePrecondition }) => {
       const parts = docRef.path.split('/');
       rememberDocument(parts[0], parts[1]);
-      ops.push({ type: 'update', collection: parts[0], id: parts[1], data });
-      ramStore.updateDocument(parts[0], parts[1], data);
-      const updated = ramStore.getDocument(parts[0], parts[1]) || { ...data, id: parts[1] };
-      if (isNativeApp()) {
-        localWrites.push(localDb.saveDoc(parts[0], parts[1], updated, 0));
-      }
+      ops.push({
+        type: 'update',
+        collection: parts[0],
+        id: parts[1],
+        data,
+        ...(updateOptions?.precondition ? { precondition: updateOptions.precondition } : {}),
+      });
+      if (!native) ramStore.updateDocument(parts[0], parts[1], data);
       return tx;
     },
     delete: (docRef: FakeDocRef) => {
       const parts = docRef.path.split('/');
       rememberDocument(parts[0], parts[1]);
       ops.push({ type: 'delete', collection: parts[0], id: parts[1], data: {} });
-      ramStore.deleteDocument(parts[0], parts[1], true);
-      if (isNativeApp()) {
-        localWrites.push(localDb.removeDoc(parts[0], parts[1], true));
-      }
+      if (!native) ramStore.deleteDocument(parts[0], parts[1], true);
       return tx;
     },
   };
@@ -628,25 +769,45 @@ export async function runTransaction<T = void>(dbRef: FakeFirestore, fn: (transa
       rollbackWebWrites();
       throw err;
     }
-    if (isNativeApp() && localWrites.length > 0) {
-      await Promise.all(localWrites);
-      syncEngine.triggerSyncOnMutation();
-    }
     try {
-      await api.batchWrite(ops.map(o => ({
+      const payloadOps = ops.map(o => ({
         type: o.type,
         collection: o.collection,
         id: o.id,
         data: o.data,
-      })));
-      if (isNativeApp()) {
+        ...(o.precondition ? { precondition: o.precondition } : {}),
+      }));
+      if (native) {
+        const localVersions = await localDb.applyAtomicBatch(
+          payloadOps,
+          txOptions?.idempotencyKey || generateRandomId(),
+        );
+        if (!isOnline()) {
+          syncEngine.triggerSyncOnMutation();
+          return result;
+        }
+        await api.batchWrite(
+          payloadOps,
+          txOptions?.idempotencyKey ? { idempotencyKey: txOptions.idempotencyKey } : undefined,
+        );
         for (const o of ops) {
-          if (o.type !== 'delete') {
-            await localDb.markAsSynced(o.collection, [o.id]);
+          const version = localVersions[`${o.collection}:${o.id}`];
+          if (o.type !== 'delete' && version) {
+            await localDb.markAsSynced(o.collection, [o.id], undefined, { [o.id]: version });
           }
         }
         void syncEngine.updatePendingCount();
+        syncEngine.triggerSyncOnMutation();
+        return result;
       }
+      if (!isNativeApp() && txOptions?.pendingScope) {
+        savePendingBatchOperations(txOptions.pendingScope, payloadOps);
+        markPendingActionSubmitted(txOptions.pendingScope);
+      }
+      await api.batchWrite(
+        payloadOps,
+        txOptions?.idempotencyKey ? { idempotencyKey: txOptions.idempotencyKey } : undefined,
+      );
     } catch (err) {
       rollbackWebWrites();
       throw err;
@@ -655,9 +816,15 @@ export async function runTransaction<T = void>(dbRef: FakeFirestore, fn: (transa
   return result;
 }
 
-export function writeBatch(dbRef: any) {
-  const ops: Array<{ collection: string; id: string; data: any; type: 'create' | 'update' | 'delete' }> = [];
-  const localWrites: Promise<unknown>[] = [];
+export function writeBatch(dbRef: any, batchOptions?: { idempotencyKey?: string; pendingScope?: string }) {
+  const ops: Array<{
+    collection: string;
+    id: string;
+    data: any;
+    type: 'create' | 'update' | 'delete';
+    precondition?: api.BatchWritePrecondition;
+  }> = [];
+  const native = isNativeApp();
   const previousDocuments = new Map<string, { collection: string; id: string; data: any | null }>();
   const rememberDocument = (collectionName: string, id: string) => {
     const key = `${collectionName}:${id}`;
@@ -680,31 +847,27 @@ export function writeBatch(dbRef: any) {
       const parts = docRef.path.split('/');
       rememberDocument(parts[0], parts[1]);
       ops.push({ collection: parts[0], id: parts[1], data, type: 'create' });
-      ramStore.setDocument(parts[0], parts[1], data);
-      if (isNativeApp()) {
-        localWrites.push(localDb.saveDoc(parts[0], parts[1], data, 0));
-      }
+      if (!native) ramStore.setDocument(parts[0], parts[1], data);
       return batch;
     },
-    update: (docRef: FakeDocRef, data: any) => {
+    update: (docRef: FakeDocRef, data: any, updateOptions?: { precondition?: api.BatchWritePrecondition }) => {
       const parts = docRef.path.split('/');
       rememberDocument(parts[0], parts[1]);
-      ops.push({ collection: parts[0], id: parts[1], data, type: 'update' });
-      ramStore.updateDocument(parts[0], parts[1], data);
-      const updated = ramStore.getDocument(parts[0], parts[1]) || { ...data, id: parts[1] };
-      if (isNativeApp()) {
-        localWrites.push(localDb.saveDoc(parts[0], parts[1], updated, 0));
-      }
+      ops.push({
+        collection: parts[0],
+        id: parts[1],
+        data,
+        type: 'update',
+        ...(updateOptions?.precondition ? { precondition: updateOptions.precondition } : {}),
+      });
+      if (!native) ramStore.updateDocument(parts[0], parts[1], data);
       return batch;
     },
     delete: (docRef: FakeDocRef) => {
       const parts = docRef.path.split('/');
       rememberDocument(parts[0], parts[1]);
       ops.push({ collection: parts[0], id: parts[1], data: {}, type: 'delete' });
-      ramStore.deleteDocument(parts[0], parts[1], true);
-      if (isNativeApp()) {
-        localWrites.push(localDb.removeDoc(parts[0], parts[1], true));
-      }
+      if (!native) ramStore.deleteDocument(parts[0], parts[1], true);
       return batch;
     },
     commit: async () => {
@@ -715,25 +878,45 @@ export function writeBatch(dbRef: any) {
           rollbackWebWrites();
           throw err;
         }
-        if (isNativeApp() && localWrites.length > 0) {
-          await Promise.all(localWrites);
-          syncEngine.triggerSyncOnMutation();
-        }
         try {
-          await api.batchWrite(ops.map(o => ({
+          const payloadOps = ops.map(o => ({
             type: o.type,
             collection: o.collection,
             id: o.id,
             data: o.data,
-          })));
-          if (isNativeApp()) {
+            ...(o.precondition ? { precondition: o.precondition } : {}),
+          }));
+          if (native) {
+            const localVersions = await localDb.applyAtomicBatch(
+              payloadOps,
+              batchOptions?.idempotencyKey || generateRandomId(),
+            );
+            if (!isOnline()) {
+              syncEngine.triggerSyncOnMutation();
+              return;
+            }
+            await api.batchWrite(
+              payloadOps,
+              batchOptions?.idempotencyKey ? { idempotencyKey: batchOptions.idempotencyKey } : undefined,
+            );
             for (const o of ops) {
-              if (o.type !== 'delete') {
-                await localDb.markAsSynced(o.collection, [o.id]);
+              const version = localVersions[`${o.collection}:${o.id}`];
+              if (o.type !== 'delete' && version) {
+                await localDb.markAsSynced(o.collection, [o.id], undefined, { [o.id]: version });
               }
             }
             void syncEngine.updatePendingCount();
+            syncEngine.triggerSyncOnMutation();
+            return;
           }
+          if (!isNativeApp() && batchOptions?.pendingScope) {
+            savePendingBatchOperations(batchOptions.pendingScope, payloadOps);
+            markPendingActionSubmitted(batchOptions.pendingScope);
+          }
+          await api.batchWrite(
+            payloadOps,
+            batchOptions?.idempotencyKey ? { idempotencyKey: batchOptions.idempotencyKey } : undefined,
+          );
         } catch (err) {
           rollbackWebWrites();
           throw err;
@@ -766,28 +949,97 @@ export function onSnapshot(
   if (queryOrCollection instanceof FakeDocRef) {
     const parts = queryOrCollection.path.split('/');
     const collName = parts[0];
-    const docId = parts[1];
+    let context = getCollectionLoadContext();
+    let active = true;
+    let identityIsCurrent = true;
+    let unsubscribeCollection = () => {};
+    const isActiveFor = (readContext: CollectionLoadContext) =>
+      active &&
+      identityIsCurrent &&
+      readContext.ownerId === context.ownerId &&
+      readContext.uid === context.uid &&
+      readContext.generation === context.generation &&
+      isCurrentCollectionLoad(readContext);
+    const emit = () => {
+      if (!isActiveFor(context)) return;
+      const readContext = context;
+      getDoc(queryOrCollection, readContext)
+        .then((snapshot) => {
+          if (isActiveFor(readContext)) callback(snapshot);
+        })
+        .catch((error) => {
+          if (isActiveFor(readContext)) onError?.(error);
+        });
+    };
 
-    // Initial emit from RAM
-    getDoc(queryOrCollection).then(snap => callback(snap)).catch(err => onError?.(err));
-
-    // Listen to collection changes
-    return ramStore.subscribe(collName, () => {
-      getDoc(queryOrCollection).then(snap => callback(snap)).catch(err => onError?.(err));
+    const unsubscribeSession = onSQLiteAuthStateChanged(() => {
+      if (!active) return;
+      const nextContext = getCollectionLoadContext();
+      if (nextContext.ownerId !== context.ownerId || nextContext.uid !== context.uid) {
+        identityIsCurrent = false;
+        unsubscribeCollection();
+        return;
+      }
+      if (nextContext.generation !== context.generation) {
+        context = nextContext;
+        emit();
+      }
     });
+    unsubscribeCollection = ramStore.subscribe(collName, emit);
+    emit();
+    return () => {
+      active = false;
+      unsubscribeCollection();
+      unsubscribeSession();
+    };
   }
 
   const collectionName = queryOrCollection instanceof FakeQuery
     ? queryOrCollection._collectionName
     : queryOrCollection.id;
+  let context = getCollectionLoadContext();
+  let active = true;
+  let identityIsCurrent = true;
+  let unsubscribeCollection = () => {};
+  const isActiveFor = (readContext: CollectionLoadContext) =>
+    active &&
+    identityIsCurrent &&
+    readContext.ownerId === context.ownerId &&
+    readContext.uid === context.uid &&
+    readContext.generation === context.generation &&
+    isCurrentCollectionLoad(readContext);
+  const emit = () => {
+    if (!isActiveFor(context)) return;
+    const readContext = context;
+    getDocs(queryOrCollection, readContext)
+      .then((snapshot) => {
+        if (isActiveFor(readContext)) callback(snapshot);
+      })
+      .catch((error) => {
+        if (isActiveFor(readContext)) onError?.(error);
+      });
+  };
 
-  // Initial emit from RAM
-  getDocs(queryOrCollection).then(snap => callback(snap)).catch(err => onError?.(err));
-
-  // Subscribe to RAM Store changes
-  return ramStore.subscribe(collectionName, () => {
-    getDocs(queryOrCollection).then(snap => callback(snap)).catch(err => onError?.(err));
+  const unsubscribeSession = onSQLiteAuthStateChanged(() => {
+    if (!active) return;
+    const nextContext = getCollectionLoadContext();
+    if (nextContext.ownerId !== context.ownerId || nextContext.uid !== context.uid) {
+      identityIsCurrent = false;
+      unsubscribeCollection();
+      return;
+    }
+    if (nextContext.generation !== context.generation) {
+      context = nextContext;
+      emit();
+    }
   });
+  unsubscribeCollection = ramStore.subscribe(collectionName, emit);
+  emit();
+  return () => {
+    active = false;
+    unsubscribeCollection();
+    unsubscribeSession();
+  };
 }
 
 // ─── Snapshot Helpers ───────────────────────────────────────
@@ -859,8 +1111,14 @@ export class FakeQueryDocSnapshot<T = any> {
   constructor(collectionName: string, data: any) {
     this._collectionName = collectionName;
     this.id = data?.id || '';
-    const converted = convertDates(data);
-    this.data = () => (converted ? { ...converted } : undefined);
+    let cachedConverted: any = undefined;
+    this.data = () => {
+      if (!data) return undefined;
+      if (cachedConverted === undefined) {
+        cachedConverted = convertDates(data);
+      }
+      return cachedConverted ? { ...cachedConverted } : undefined;
+    };
     this.exists = () => data !== null && data !== undefined;
     this.ref = new FakeDocRef(collectionName, data?.id || '');
   }
@@ -876,8 +1134,14 @@ export class FakeDocSnapshot<T = any> {
   constructor(collectionName: string, docId: string, data: any) {
     this._collectionName = collectionName;
     this.id = docId;
-    const converted = convertDates(data);
-    this.data = () => (converted ? { ...converted } : undefined);
+    let cachedConverted: any = undefined;
+    this.data = () => {
+      if (!data) return undefined;
+      if (cachedConverted === undefined) {
+        cachedConverted = convertDates(data);
+      }
+      return cachedConverted ? { ...cachedConverted } : undefined;
+    };
     this.exists = () => data !== null && data !== undefined;
     this.ref = new FakeDocRef(collectionName, docId);
   }

@@ -6,6 +6,8 @@
 
 import { useState, useEffect } from 'react';
 import { customerService, type WithId } from '../services/dataAccess';
+import { getSQLiteSessionGeneration } from '../services/sqliteSession';
+import { useSQLiteSessionGeneration } from './useSQLiteSessionGeneration';
 
 interface UseCustomersOptions {
   ownerId: string;
@@ -29,9 +31,12 @@ export function useCustomers({
   const [totalPages, setTotalPages] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const sessionGeneration = useSQLiteSessionGeneration();
+  const paginatedSessionGeneration = isPaginated ? sessionGeneration : 0;
 
   // Listen customers (debt field do VPS bot sync, luôn là authoritative)
   useEffect(() => {
+    let active = true;
     if (!ownerId || !enabled) {
       setCustomers([]);
       setLoading(false);
@@ -41,15 +46,20 @@ export function useCustomers({
     setLoading(true);
 
     if (isPaginated) {
+      const requestGeneration = paginatedSessionGeneration;
+      const isCurrent = () =>
+        active && getSQLiteSessionGeneration() === requestGeneration;
       const fetchData = async () => {
         try {
           const res = await customerService.getCustomersPaginated(ownerId, page, pageSize, searchKeyword);
+          if (!isCurrent()) return;
           setCustomers(res.items);
           setTotalItems(res.totalItems);
           setTotalPages(res.totalPages);
           setLoading(false);
           setError(null);
         } catch (err) {
+          if (!isCurrent()) return;
           console.error('useCustomers paginated error:', err);
           setError(err as Error);
           setLoading(false);
@@ -67,6 +77,7 @@ export function useCustomers({
       window.addEventListener('collection_changed', handleGlobalChange);
 
       return () => {
+        active = false;
         window.removeEventListener('collection_changed', handleGlobalChange);
       };
     } else {
@@ -83,9 +94,20 @@ export function useCustomers({
           setLoading(false);
         }
       );
-      return unsubscribe;
+      return () => {
+        active = false;
+        unsubscribe();
+      };
     }
-  }, [ownerId, enabled, isPaginated, page, pageSize, searchKeyword]);
+  }, [
+    ownerId,
+    enabled,
+    isPaginated,
+    page,
+    pageSize,
+    searchKeyword,
+    paginatedSessionGeneration,
+  ]);
 
   return {
     customers,

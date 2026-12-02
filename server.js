@@ -69,7 +69,7 @@ import cron from 'node-cron';
 cron.schedule(`30 17 * * *`, async () => {
   console.log('Running End-of-Day Cron Job...');
   try {
-    const res = await fetch(`http://localhost:${PORT}/api/cron-eod`, {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-eod`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${process.env.CRON_SECRET || ''}`
@@ -89,7 +89,7 @@ cron.schedule(`30 17 * * *`, async () => {
 cron.schedule('0 * * * *', async () => {
   console.log('Running Hourly Debt Sync Cron Job...');
   try {
-    const res = await fetch(`http://localhost:${PORT}/api/cron-debt-sync`, {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-debt-sync`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${process.env.CRON_SECRET || ''}`
@@ -109,8 +109,11 @@ cron.schedule('0 * * * *', async () => {
 cron.schedule('0 */6 * * *', async () => {
   console.log('Running Trash Auto-Purge Cron Job...');
   try {
-    const res = await fetch(`http://localhost:${PORT}/api/cron-trash`, {
-      method: 'GET'
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-trash`, {
+      method: 'GET',
+      headers: {
+        'x-api-key': 'dunvex_b0b177d643677fb0a676bd3001881112'
+      }
     });
     const data = await res.json();
     console.log('Trash Purge Result:', data);
@@ -126,7 +129,7 @@ cron.schedule('0 */6 * * *', async () => {
 cron.schedule('*/30 * * * *', async () => {
   console.log('Running Subscription Expiry & Feature Lock Cron Job...');
   try {
-    const res = await fetch(`http://localhost:${PORT}/api/cron-subscription-expiry`, {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-subscription-expiry`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${process.env.CRON_SECRET || 'dunvex-cron-secret'}`
@@ -146,7 +149,7 @@ cron.schedule('*/30 * * * *', async () => {
 setTimeout(async () => {
   try {
     console.log('Running initial Subscription Expiry scan on startup...');
-    const res = await fetch(`http://localhost:${PORT}/api/cron-subscription-expiry`, {
+    const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-subscription-expiry`, {
       method: 'GET',
       headers: {
         'Authorization': `Bearer ${process.env.CRON_SECRET || 'dunvex-cron-secret'}`

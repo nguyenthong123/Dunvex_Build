@@ -4,7 +4,12 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
-    include: ['src/**/*.test.ts', 'src/**/*.test.tsx', 'server/routes/releases.test.js'],
+    include: [
+      'src/**/*.test.ts',
+      'src/**/*.test.tsx',
+      'server/routes/releases.test.js',
+      'server/inventory-summary.test.js',
+    ],
   },
 });
 

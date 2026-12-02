@@ -1,7 +1,10 @@
 import { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { auth, db } from '../services/firebase';
-import { doc, writeBatch, increment, collection, serverTimestamp } from '../services/firebase';
+import { doc, writeBatch, increment, collection, serverTimestamp, query, where, getDocs } from '../services/firebase';
+import { buildOrderReturnMovement, resolveOrderRollbackTargets } from '../services/inventoryMovementService';
+import { PendingActionRecoveryBanner } from '../components/shared/PendingActionRecoveryBanner';
+import { beginOrReuseAction, classifyBatchError, clearPendingAction, getStableActionDocId } from '../services/actionIdempotency';
 import { useOrders } from '../hooks/useOrders';
 import { useProducts } from '../hooks/useProducts';
 import { customerRebateService } from '../services/dataAccess';
@@ -283,59 +286,55 @@ const OrderList = () => {
 	};
 
 	const deleteOrder = async (id: string) => {
+		const delScope = `order_delete:${id}`;
 		try {
 			const order = orders.find(o => o.id === id);
-			const batch = writeBatch(db);
+			const action = beginOrReuseAction(delScope, { id, status: order?.status || '' });
+			const batch = writeBatch(db, { idempotencyKey: action.actionId, pendingScope: delScope });
 
-			// 1. Phục hồi tồn kho nếu đơn đã chốt
-			if (order?.status === 'Đơn chốt') {
-				for (const item of (order?.products || order?.items || [])) {
-					const qty = Number(item.qty) || 0;
-					if (item.productId && qty > 0) {
-						const prodRef = doc(db, 'products', item.productId);
-						batch.update(prodRef, { stock: increment(qty) });
+			// Reverse only the unreturned quantity recorded for this order.
+			const outLogsSnap = await getDocs(
+				query(
+					collection(db, 'inventory_logs'),
+					where('ownerId', '==', owner.ownerId || ''),
+					where('orderId', '==', id)
+				)
+			);
+			const actualLogs = outLogsSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+			const hasOriginalExport = actualLogs.some((log: any) => String(log?.type || '').toLowerCase() === 'out');
+			const rollbackTargets = hasOriginalExport || order?.status === 'Đơn chốt'
+				? resolveOrderRollbackTargets(order, actualLogs)
+				: [];
 
-						const invLogRef = doc(collection(db, 'inventory_logs'));
-						batch.set(invLogRef, {
-							productId: item.productId,
+			rollbackTargets.forEach((target, idx) => {
+				if (target.productId && target.qty > 0) {
+					const prodRef = doc(db, 'products', target.productId);
+					batch.update(prodRef, { stock: increment(target.qty) });
+
+					const invLogRef = doc(db, 'inventory_logs', getStableActionDocId(delScope, action, `inv_${idx}`));
+					batch.set(invLogRef, {
+						...buildOrderReturnMovement({
+							productId: target.productId,
+							originProductId: target.originProductId,
+							qty: target.qty,
 							orderId: id,
-							customerName: order?.customerName || 'Khách',
-							productName: item.name || 'Sản phẩm',
-							type: 'in',
-							qty: qty,
-							note: `Hoàn kho do xóa đơn hàng #${id.slice(0, 8)}`,
 							ownerId: owner.ownerId || '',
-							user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-							createdAt: serverTimestamp()
-						});
-					}
+							actionId: action.actionId,
+							referenceLineId: `${action.actionId}:line:${idx}:${target.productId}`,
+							customerName: order?.customerName || 'Khách',
+							productName: target.productName || 'Sản phẩm',
+							userName: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
+							createdAt: action.fixedTimestamp,
+							note: target.fromActualLog
+								? `Hoàn kho theo movement gốc do xóa đơn hàng #${id.slice(0, 8)}`
+								: `Hoàn kho theo dòng đơn (không có log gốc) #${id.slice(0, 8)}`,
+						}),
+					});
 				}
-			}
+			});
 
-			// 2. Xóa đơn hàng
+			// 2. Xóa đơn hàng (server /_batch tự chạy cascadeDebtCleanup & recalcCustomerDebt cuối transaction; không ghi đè hoặc tạo fake 'payment' trong debts)
 			batch.delete(doc(db, 'orders', id));
-
-			// 2.5 Hoàn nợ khách hàng nếu đơn chốt
-			if (order?.customerId && order?.status === 'Đơn chốt') {
-				batch.update(doc(db, 'customers', order.customerId), {
-					debt: increment(-Number(order.totalAmount || 0)),
-					totalDebt: increment(-Number(order.totalAmount || 0)),
-					totalOrdersAmount: increment(-Number(order.totalAmount || 0)),
-					updatedAt: serverTimestamp()
-				});
-				const debtRef = doc(collection(db, 'debts'));
-				batch.set(debtRef, {
-					customerId: order.customerId,
-					customerName: order.customerName || '',
-					type: 'payment',
-					amount: Number(order.totalAmount || 0),
-					orderId: id,
-					note: 'Xóa đơn hàng - hoàn nợ',
-					ownerId: owner.ownerId || '',
-					createdBy: auth.currentUser?.uid || '',
-					createdAt: serverTimestamp()
-				});
-			}
 
 			// 2.8 Hoàn chiết khấu
 			if (order?.status === 'Đơn chốt' && order?.rebateId) {
@@ -347,17 +346,18 @@ const OrderList = () => {
 			}
 
 			// 3. Log Audit
-			const auditRef = doc(collection(db, 'audit_logs'));
+			const auditRef = doc(db, 'audit_logs', getStableActionDocId(delScope, action, 'audit'));
 			batch.set(auditRef, {
 				action: 'Xóa đơn hàng',
 				user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
 				userId: auth.currentUser?.uid || '',
 				ownerId: owner.ownerId || '',
 				details: `Đã xóa đơn hàng của ${order?.customerName || 'Khách'} - Trị giá: ${formatPrice(order?.totalAmount || 0)}`,
-				createdAt: serverTimestamp()
+				createdAt: action.fixedTimestamp
 			});
 
 			await batch.commit();
+			clearPendingAction(delScope);
 
 			setShowDetail(false);
 			const msg = `🗑️ Đã xóa đơn của ${order?.customerName || 'Khách'}`;
@@ -369,8 +369,12 @@ const OrderList = () => {
 			if (order?.status === 'Đơn chốt') {
 				sendTelegramNotification(owner.ownerId, `🗑️ <b>ĐƠN CHỐT ĐÃ BỊ XÓA</b>\n- Khách hàng: <b>${order?.customerName}</b>\n- Tổng tiền: <b>${formatPrice(order?.totalAmount || 0)}</b>\n- Người thao tác: ${auth.currentUser?.displayName || 'Admin'}`);
 			}
-		} catch (error) {
-			showToast("Lỗi khi xóa đơn hàng", "error");
+		} catch (error: any) {
+			const classified = classifyBatchError(error);
+			if (classified.shouldClearPending) {
+				clearPendingAction(delScope);
+			}
+			showToast(classified.message, classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning');
 			console.error(error);
 		}
 	};
@@ -498,6 +502,19 @@ const OrderList = () => {
 					</button>
 				</div>
 			</header>
+			<div className="px-4 md:px-8 pt-3">
+				<PendingActionRecoveryBanner
+					scopePrefixes={['order_delete:', 'order_create', 'order_edit:']}
+					title="Thao tác đơn hàng đang chờ xác nhận từ phiên trước"
+					showToast={showToast}
+					onRecovered={() => {
+						refreshCollection('orders');
+						refreshCollection('products');
+						refreshCollection('inventory_logs');
+						refreshCollection('customers');
+					}}
+				/>
+			</div>
 
 			{/* 🗓️ FILTER PANEL WITH DATE PRESETS */}
 			{showFilterOptions && (

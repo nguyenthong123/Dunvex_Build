@@ -17,6 +17,7 @@ import {
 import { useOwner } from '../hooks/useOwner';
 import { useToast } from '../components/shared/Toast';
 import { apiUrl } from '../services/apiClient';
+import { buildAdminDebtPreview, type AdminDebtPreviewResult } from '../services/adminDebtPreview';
 import { TabItem, InputSection, LogoUploadSection } from '../components/admin/SharedComponents';
 import { UserManagement } from '../components/admin/UserManagement';
 import { AttendanceAdmin } from '../components/admin/AttendanceAdmin';
@@ -291,57 +292,40 @@ const AdminSettings = () => {
 		}
 	};
 
+	const [debtPreview, setDebtPreview] = useState<AdminDebtPreviewResult | null>(null);
+
 	const handleMigrateDebt = async () => {
 		if (!owner.ownerId) return;
-		showConfirm(
-			"Đồng bộ công nợ toàn hệ thống",
-			"CẢNH BÁO: Việc này sẽ quét toàn bộ Đơn hàng và Phiếu thu để tính lại Công nợ cho TẤT CẢ khách hàng. Bạn có chắc chắn muốn tiếp tục?",
-			async () => {
-				setLoading(true);
-				try {
-					const customersSnap = await getDocs(query(collection(db, 'customers'), where('ownerId', '==', owner.ownerId)));
-					const ordersSnap = await getDocs(query(collection(db, 'orders'), where('ownerId', '==', owner.ownerId)));
-					const paymentsSnap = await getDocs(query(collection(db, 'payments'), where('ownerId', '==', owner.ownerId)));
+		setLoading(true);
+		try {
+			const [customersSnap, ordersSnap, paymentsSnap, debtsSnap, trashSnap] = await Promise.all([
+				getDocs(query(collection(db, 'customers'), where('ownerId', '==', owner.ownerId))),
+				getDocs(query(collection(db, 'orders'), where('ownerId', '==', owner.ownerId))),
+				getDocs(query(collection(db, 'payments'), where('ownerId', '==', owner.ownerId))),
+				getDocs(query(collection(db, 'debts'), where('ownerId', '==', owner.ownerId))),
+				getDocs(query(collection(db, 'trash'), where('ownerId', '==', owner.ownerId))),
+			]);
 
-					const chunks = [];
-					let currentBatch = writeBatch(db);
-					let operationCount = 0;
-					let updateCount = 0;
+			const preview = buildAdminDebtPreview({
+				ownerId: owner.ownerId,
+				customers: customersSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+				orders: ordersSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+				payments: paymentsSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+				debts: debtsSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+				trash: trashSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+			});
 
-					customersSnap.docs.forEach((customerDoc) => {
-						const customerId = customerDoc.id;
-						const custOrders = ordersSnap.docs.filter(o => o.data().customerId === customerId && o.data().status === 'Đơn chốt');
-						const custPayments = paymentsSnap.docs.filter(p => p.data().customerId === customerId);
-
-						const totalBuy = custOrders.reduce((sum, o) => sum + (Number(o.data().totalAmount) || 0), 0);
-						const totalPay = custPayments.reduce((sum, p) => sum + (Number(p.data().amount) || 0), 0);
-						const finalDebt = totalBuy - totalPay;
-
-						currentBatch.update(customerDoc.ref, { debt: finalDebt });
-						operationCount++;
-						updateCount++;
-
-						if (operationCount === 400) {
-							chunks.push(currentBatch.commit());
-							currentBatch = writeBatch(db);
-							operationCount = 0;
-						}
-					});
-
-					if (operationCount > 0) {
-						chunks.push(currentBatch.commit());
-					}
-
-					await Promise.all(chunks);
-					showToast(`Đã đồng bộ công nợ cho ${updateCount} khách hàng thành công!`, "success");
-				} catch (error: any) {
-					console.error("Migration Error:", error);
-					showToast("Lỗi đồng bộ công nợ: " + error.message, "error");
-				} finally {
-					setLoading(false);
-				}
-			}
-		);
+			setDebtPreview(preview);
+			showToast(
+				`Kiểm tra chỉ đọc hoàn tất: ${preview.report.summary.discrepancyCount} lệch, ${preview.report.summary.advanceCreditCount} ứng trước (<0). Chế độ ghi đè đang tạm khóa.`,
+				preview.report.summary.discrepancyCount > 0 ? "warning" : "success",
+			);
+		} catch (error: any) {
+			console.error("Debt Preview Error:", error);
+			showToast("Lỗi kiểm tra đối chiếu công nợ: " + error.message, "error");
+		} finally {
+			setLoading(false);
+		}
 	};
 
 	const handleAddUser = async () => {
@@ -846,13 +830,35 @@ const AdminSettings = () => {
 									</div>
 								</div>
 								<div className="mt-8 flex justify-between items-center">
-									<button onClick={handleMigrateDebt} disabled={loading} className="flex items-center gap-2 bg-rose-500/10 text-rose-600 px-4 py-2 rounded-xl font-bold hover:bg-rose-500/20 transition-all disabled:opacity-50 text-xs">
-										<RefreshCcw size={16} /> Đồng bộ Công Nợ Toàn Hệ Thống
+									<button onClick={handleMigrateDebt} disabled={loading} className="flex items-center gap-2 bg-amber-500/10 text-amber-700 dark:text-amber-300 px-4 py-2 rounded-xl font-bold hover:bg-amber-500/20 transition-all disabled:opacity-50 text-xs">
+										<RefreshCcw size={16} /> Kiểm Tra Đối Chiếu Công Nợ (Chỉ Đọc)
 									</button>
 									<button onClick={handleSaveSettings} disabled={loading} className="flex items-center gap-2 bg-[#1A237E] dark:bg-indigo-600 text-white px-6 py-3 rounded-xl font-bold hover:opacity-90 transition-all disabled:opacity-50">
 										<Save size={20} /> {loading ? 'Đang lưu...' : 'Lưu Thay Đổi'}
 									</button>
 								</div>
+								{debtPreview && (
+									<div className="mt-4 rounded-2xl border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-950 dark:border-amber-800/50 dark:bg-amber-950/20 dark:text-amber-100">
+										<div className="flex items-center justify-between gap-2 mb-2">
+											<p className="font-bold">Báo cáo đối chiếu công nợ 3 lớp (Chế độ chỉ đọc — Apply đang tạm khóa)</p>
+											<button onClick={() => setDebtPreview(null)} className="text-amber-700 hover:underline font-semibold">Đóng</button>
+										</div>
+										<p className="opacity-80 mb-2">{debtPreview.lockReason}</p>
+										<p className="font-semibold mb-2">
+											Tổng: {debtPreview.report.summary.totalEntities} | Khớp: {debtPreview.report.summary.matchedCount} | Lệch: {debtPreview.report.summary.discrepancyCount} | Ứng trước (&lt;0): {debtPreview.report.summary.advanceCreditCount}
+										</p>
+										{debtPreview.discrepancies.length > 0 && (
+											<div className="max-h-48 overflow-y-auto space-y-1">
+												{debtPreview.discrepancies.slice(0, 20).map((row) => (
+													<div key={row.customerId} className="rounded-lg bg-white/80 dark:bg-slate-900/60 px-3 py-1.5 flex flex-wrap justify-between gap-2">
+														<span className="font-semibold">{row.customerName} ({row.customerId})</span>
+														<span>A(Đơn-Thu): {row.layerADebt.toLocaleString('vi-VN')} | B(Sổ): {row.layerBLedgerDebt.toLocaleString('vi-VN')} | C(KH): {row.layerCCustomerDebt.toLocaleString('vi-VN')}</span>
+													</div>
+												))}
+											</div>
+										)}
+									</div>
+								)}
 							</div>
 
 							<div className="bg-white dark:bg-slate-900 p-6 md:p-8 rounded-[2rem] shadow-sm border border-slate-100 dark:border-slate-800">

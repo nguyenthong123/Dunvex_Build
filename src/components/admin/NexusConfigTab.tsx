@@ -73,7 +73,7 @@ export function NexusConfigTab({
 
 	// n8n Super Admin AI Agent State
 	const [nexusAgentUrl, setNexusAgentUrl] = useState(() => {
-		return systemConfig?.nexus_agent_webhook_url || localStorage.getItem('nexus_agent_webhook_url') || 'https://34-133-127-214.nip.io/webhook/nexus-agent';
+		return systemConfig?.nexus_agent_webhook_url || localStorage.getItem('nexus_agent_webhook_url') || 'https://34-169-201-51.sslip.io/webhook/nexus-agent';
 	});
 	const [agentChatId, setAgentChatId] = useState(() => {
 		return systemConfig?.nexus_agent_chat_id || localStorage.getItem('nexus_agent_chat_id') || '';
@@ -349,7 +349,7 @@ export function NexusConfigTab({
 								className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-mono dark:text-white outline-none focus:border-purple-500" 
 								value={nexusAgentUrl} 
 								onChange={e => setNexusAgentUrl(e.target.value)}
-								placeholder="https://34-133-127-214.nip.io/webhook/nexus-agent"
+								placeholder="https://34-169-201-51.sslip.io/webhook/nexus-agent"
 							/>
 							<p className="text-[11px] text-slate-400 mt-1.5">
 								URL Webhook từ workflow <strong>Dunvex Nexus - Super Admin AI Agent</strong> trên n8n.

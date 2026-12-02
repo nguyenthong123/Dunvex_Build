@@ -1,5 +1,5 @@
 import * as db from '../db.js';
-import { sendTelegramMessage } from '../telegram-helper.js';
+import { sendTelegramMessage, dispatchNewOrderNotification } from '../telegram-helper.js';
 
 function now() {
   return new Date().toISOString();
@@ -391,13 +391,22 @@ async function handler(req, res) {
     }
 
     // Telegram notification
-    const chatId = keyDoc.telegramGroupChatId || keyDoc.telegramChatId;
-    if (keyDoc.telegramBotToken && chatId && keyDoc.notifyNewOrder !== false) {
+    if (keyDoc.notifyNewOrder !== false) {
       try {
-        const message = `📦 <b>ĐƠN HÀNG MỚI (CHỐT)</b>\n- Khách hàng: <b>${customerName || 'Khách vãng lai'}</b>\n- Tổng tiền: <b>${new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(totalAmount)}</b>\n- Người thao tác: Bot Trợ Lý (Webhook)`;
-        await sendTelegramMessage(keyDoc.telegramBotToken, chatId, message);
+        await dispatchNewOrderNotification(ownerId, order, 'webhook');
       } catch (teleErr) {
-        console.error('Failed to send Telegram notification:', teleErr);
+        console.error('Failed to send Telegram notification via dispatch:', teleErr);
+        // Direct fallback if dispatch failed
+        const chatId = keyDoc.telegramGroupChatId || keyDoc.telegramChatId;
+        if (keyDoc.telegramBotToken && chatId) {
+          try {
+            const formattedTotal = new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(totalAmount);
+            const message = `📦 <b>ĐƠN HÀNG MỚI (CHỐT)</b>\n- Khách hàng: <b>${customerName || 'Khách vãng lai'}</b>\n- Tổng tiền: <b>${formattedTotal}</b>\n- Người thao tác: Bot Trợ Lý (Webhook)`;
+            await sendTelegramMessage(keyDoc.telegramBotToken, chatId, message);
+          } catch (e) {
+            console.error('Direct Telegram notification failed:', e);
+          }
+        }
       }
     }
 

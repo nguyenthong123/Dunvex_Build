@@ -17,7 +17,7 @@ interface OrderLineItemsProps {
     setLineSearchQuery: (query: string) => void;
     categories: any[];
     products: any[];
-    getEffectiveStock: (product: any) => number;
+    getEffectiveStock: (product: any) => number | null;
     copyToClipboard: (text: string, label: string) => void;
     setShowScanner: (show: boolean) => void;
     normalizeText: (text: string) => string;
@@ -281,8 +281,8 @@ const OrderLineItems: React.FC<OrderLineItemsProps> = ({
                                                                 </div>
                                                                 <div className="text-right shrink-0">
                                                                     <div className="text-xs font-black text-[#f27121] mb-0.5">{p.priceSell.toLocaleString('vi-VN')} đ</div>
-                                                                    <div className={`text-[9px] font-black uppercase tracking-widest ${effStock > 0 ? 'text-green-500' : 'text-rose-500'}`}>
-                                                                        {effStock > 0 ? `TỒN: ${effStock}` : 'HẾT HÀNG'}
+                                                                    <div className={`text-[9px] font-black uppercase tracking-widest ${effStock === null ? 'text-amber-500' : effStock > 0 ? 'text-green-500' : 'text-rose-500'}`}>
+                                                                        {effStock === null ? 'KHÔNG RÕ TỒN KHO' : effStock > 0 ? `TỒN: ${effStock}` : 'HẾT HÀNG'}
                                                                     </div>
                                                                 </div>
                                                             </div>

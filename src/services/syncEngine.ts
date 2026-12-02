@@ -21,6 +21,13 @@ export interface SyncState {
 
 type SyncListener = (state: SyncState) => void;
 
+const COLLECTIONS_TO_PULL = [
+  'customers', 'products', 'orders', 'order_items', 'suppliers', 'supplier_debts',
+  'debts', 'payments', 'purchase_orders', 'inventory_logs', 'checkins', 'attendance_logs',
+  'price_lists', 'coupons', 'rebate_tiers', 'customer_rebates', 'users', 'system_config',
+  'settings', 'categories', 'units', 'specifications', 'packagings', 'densities',
+];
+
 class SyncEngine {
   private isSyncing = false;
   private isOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
@@ -249,6 +256,7 @@ class SyncEngine {
     ownerId: string,
     generation: number,
   ): Promise<{ changes: Record<string, any[]>; deletions: Record<string, string[]>; server_time: number; pulled: number } | null> {
+    const mergeGuards = await localDb.captureRemoteMergeGuards(COLLECTIONS_TO_PULL, ownerId);
     const remoteIds = new Map<string, Set<string>>();
     const imageUrlsToPrecache = new Set<string>();
     let cursor: string | null = null;
@@ -282,7 +290,7 @@ class SyncEngine {
       if (generation !== this.accountGeneration || ownerId !== this.resolveOwnerId()) return null;
 
       serverTime = Number(data.server_time) || serverTime;
-      await localDb.upsertRemoteChanges(data.changes, ownerId);
+      await localDb.upsertRemoteChanges(data.changes, ownerId, mergeGuards);
       for (const [table, rows] of Object.entries(data.changes)) {
         if (!Array.isArray(rows)) continue;
         let ids = remoteIds.get(table);
@@ -296,7 +304,7 @@ class SyncEngine {
       }
 
       if (pageNumber === 0 && data.deletions) {
-        await localDb.applyRemoteDeletions(data.deletions, ownerId);
+        await localDb.applyRemoteDeletions(data.deletions, ownerId, mergeGuards);
       }
 
       const pageCount = Object.values(data.changes).reduce(
@@ -337,7 +345,7 @@ class SyncEngine {
 
     if (since === 0 && generation === this.accountGeneration && ownerId === this.resolveOwnerId()) {
       for (const [table, ids] of remoteIds) {
-        await localDb.reconcileFullSync(table, ids, ownerId);
+        await localDb.reconcileFullSync(table, ids, ownerId, mergeGuards);
       }
     }
 
@@ -411,6 +419,7 @@ class SyncEngine {
       const sanitizeRecordForVPS = (item: any): any => {
         if (!item || typeof item !== 'object') return item;
         const copy = { ...item };
+        delete copy.__localMutationVersion;
         for (const [k, v] of Object.entries(copy)) {
           if (typeof v === 'string') {
             if (
@@ -464,8 +473,20 @@ class SyncEngine {
           pushHandled = true;
           for (const [table, ids] of Object.entries(pushData.synced_ids)) {
             if (Array.isArray(ids) && ids.length > 0) {
-              await localDb.markAsSynced(table, ids as string[], ownerId);
-              pushedCount += ids.length;
+              const expectedLocalVersionById: Record<string, unknown> = {};
+              const recordsById = new Map(
+                ((unsynced as Record<string, any[]>)[table] || []).map((record) => [record.id, record]),
+              );
+              const ackIds = (ids as string[]).filter((id) => {
+                const version = recordsById.get(id)?.__localMutationVersion;
+                if (!version) return false;
+                expectedLocalVersionById[id] = version;
+                return true;
+              });
+              if (ackIds.length > 0) {
+                await localDb.markAsSynced(table, ackIds, ownerId, expectedLocalVersionById);
+              }
+              pushedCount += ackIds.length;
             }
           }
           if (Array.isArray(pushData.rejected_ids)) {
@@ -497,7 +518,17 @@ class SyncEngine {
               } catch {}
             }
             if (syncedIds.length > 0) {
-              await localDb.markAsSynced(col, syncedIds, ownerId);
+              const expectedLocalVersionById: Record<string, unknown> = {};
+              const ackIds = syncedIds.filter((id) => {
+                const record = (unsynced as Record<string, any[]>)[col]?.find((item) => item.id === id);
+                const version = record?.__localMutationVersion;
+                if (!version) return false;
+                expectedLocalVersionById[id] = version;
+                return true;
+              });
+              if (ackIds.length > 0) {
+                await localDb.markAsSynced(col, ackIds, ownerId, expectedLocalVersionById);
+              }
             }
           }
         }
@@ -512,7 +543,6 @@ class SyncEngine {
         if (pullData) {
           pulledCount = pullData.pulled;
           if (pullData.changes) {
-            await localDb.upsertRemoteChanges(pullData.changes);
             for (const arr of Object.values(pullData.changes)) {
               if (Array.isArray(arr)) pulledCount += arr.length;
             }
@@ -535,23 +565,6 @@ class SyncEngine {
             }
           }
 
-          // 2. Xóa triệt để các bản ghi đã bị xóa trên Web / VPS
-          if (pullData.deletions) {
-            const delCount = await localDb.applyRemoteDeletions(pullData.deletions);
-            pulledCount += delCount;
-          }
-
-          // 3. Đối soát Full Sync: loại bỏ các bản ghi mồ côi đã bị xóa trên máy chủ
-          if (lastSync === 0 && pullData.changes) {
-            for (const [table, items] of Object.entries(pullData.changes)) {
-              if (Array.isArray(items)) {
-                const remoteIds = new Set((items as any[]).map(i => i.id).filter(Boolean));
-                const removed = await localDb.reconcileFullSync(table, remoteIds, ownerId);
-                pulledCount += removed;
-              }
-            }
-          }
-
           if (pullData.server_time) {
             this.lastSyncTime = pullData.server_time;
             await localDb.setLastSyncTime(pullData.server_time, ownerId || '');
@@ -565,14 +578,9 @@ class SyncEngine {
 
       // Fallback: If VPS /api/sync/pull returned 404, pull directly from /api/data/:collection
       if (!pullHandled && generation === this.accountGeneration && ownerId === this.resolveOwnerId()) {
-        const collectionsToPull = [
-          'customers', 'products', 'orders', 'order_items', 'suppliers', 'supplier_debts', 
-          'debts', 'payments', 'purchase_orders', 'inventory_logs', 'checkins', 'attendance_logs', 
-          'price_lists', 'coupons', 'rebate_tiers', 'customer_rebates', 'users', 'system_config', 
-          'settings', 'categories', 'units', 'specifications', 'packagings', 'densities'
-        ];
+        const mergeGuards = await localDb.captureRemoteMergeGuards(COLLECTIONS_TO_PULL, ownerId || '');
         const changes: Record<string, any[]> = {};
-        for (const col of collectionsToPull) {
+        for (const col of COLLECTIONS_TO_PULL) {
           try {
             const res = await fetch(apiUrl(`/api/data/${col}?limit=10000`), {
               headers: {
@@ -588,14 +596,14 @@ class SyncEngine {
                   pulledCount += data.data.length;
                 }
                 const remoteIds = new Set((data.data as any[]).map(d => d.id).filter(Boolean));
-                const removed = await localDb.reconcileFullSync(col, remoteIds, ownerId);
+                const removed = await localDb.reconcileFullSync(col, remoteIds, ownerId, mergeGuards);
                 pulledCount += removed;
               }
             }
           } catch {}
         }
         if (Object.keys(changes).length > 0) {
-          await localDb.upsertRemoteChanges(changes, ownerId || '');
+          await localDb.upsertRemoteChanges(changes, ownerId || '', mergeGuards);
           if (Array.isArray(changes.products) && changes.products.length > 0) {
             offlineImageCache.precacheProducts(changes.products);
           }

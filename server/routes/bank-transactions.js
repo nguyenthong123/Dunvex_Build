@@ -40,7 +40,7 @@ export default async function handler(req, res) {
       if (config && config.isEnabled && config.apiUrl) {
         try {
           console.log(`Fetching bank transactions from custom API URL: ${config.apiUrl}`);
-          const fetchRes = await fetch(config.apiUrl);
+          const fetchRes = await fetch(config.apiUrl, { signal: AbortSignal.timeout(5000) });
           if (fetchRes.ok) {
             const rawData = await fetchRes.json();
             let list = [];

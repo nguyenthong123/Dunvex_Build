@@ -1,6 +1,7 @@
 import React, { useMemo, useState, useEffect } from 'react';
 import { QRCodeCanvas } from 'qrcode.react';
 import { CachedImage } from '../shared/CachedImage';
+import { resolveInventoryStockProduct } from '../../services/inventoryMovementService';
 
 interface InventoryDetailModalProps {
 	show: boolean;
@@ -131,28 +132,36 @@ const InventoryDetailModal: React.FC<InventoryDetailModalProps> = ({
 		};
 	};
 
+	const stockResolution = useMemo(() => {
+		if (!selectedProduct) return { product: null, error: '' };
+		try {
+			const product = resolveInventoryStockProduct(selectedProduct, products);
+			if (!Number.isFinite(Number(product.stock))) throw new Error('Tồn kho nguồn không hợp lệ.');
+			return { product, error: '' };
+		} catch (error: any) {
+			return { product: null, error: error?.message || 'Không thể xác định kho liên kết.' };
+		}
+	}, [products, selectedProduct]);
+
 	// Inventory-specific: stock logs for this product (Must be declared before early return to obey Rules of Hooks)
 	const stockLogs = useMemo(() => {
-		if (context !== 'inventory' || !inventoryLogs.length || !selectedProduct) return [];
+		const stockProductId = stockResolution.product?.id;
+		if (context !== 'inventory' || !inventoryLogs.length || !stockProductId) return [];
 		return inventoryLogs
-			.filter((l: any) => l.productId === selectedProduct.id)
+			.filter((l: any) => l.productId === stockProductId)
 			.sort((a: any, b: any) => {
 				const timeA = parseDate(a.timestamp || a.createdAt)?.getTime() || 0;
 				const timeB = parseDate(b.timestamp || b.createdAt)?.getTime() || 0;
 				return timeB - timeA;
 			})
 			.slice(0, 20);
-	}, [inventoryLogs, selectedProduct?.id, context]);
+	}, [inventoryLogs, stockResolution.product?.id, context]);
 
 	if (!show || !selectedProduct) return null;
 
-	const groupedStock = selectedProduct.sku 
-		? products.filter(p => p.sku === selectedProduct.sku).reduce((sum, p) => sum + (Number(p.stock) || 0), 0) 
-		: selectedProduct.stock;
-
-	const skuCount = selectedProduct.sku 
-		? products.filter(p => p.sku === selectedProduct.sku).length 
-		: 0;
+	const groupedStock = stockResolution.product
+		? Number(stockResolution.product.stock)
+		: null;
 
 	const title = context === 'inventory' ? 'Chi tiết tồn kho' : 'Chi tiết sản phẩm';
 
@@ -222,13 +231,15 @@ const InventoryDetailModal: React.FC<InventoryDetailModalProps> = ({
 								<div>
 									<p className="text-[10px] font-black text-slate-400 uppercase">Tồn kho hiện tại</p>
 									<p className="text-2xl font-black text-[#1A237E] dark:text-indigo-400">
-										{groupedStock} <span className="text-sm font-semibold">{selectedProduct.unit}</span>
+										{stockResolution.error ? 'Không xác định' : groupedStock} <span className="text-sm font-semibold">{selectedProduct.unit}</span>
 									</p>
 								</div>
 							</div>
-							{skuCount > 1 && (
-								<p className="text-[9px] text-slate-400 italic mt-2 ml-9">Tổng gộp từ {skuCount} bản ghi SKU</p>
-							)}
+							{stockResolution.error ? (
+								<p className="text-xs text-rose-600 mt-2 ml-9">{stockResolution.error}</p>
+							) : selectedProduct.linkedProductId ? (
+								<p className="text-[9px] text-slate-500 italic mt-2 ml-9">Kho liên kết: {stockResolution.product?.name}</p>
+							) : null}
 						</div>
 					)}
 
@@ -250,8 +261,9 @@ const InventoryDetailModal: React.FC<InventoryDetailModalProps> = ({
 								<div className="flex-1 min-w-0">
 									<p className="text-[10px] font-black text-slate-400 uppercase">Tồn kho</p>
 									<p className="text-base font-bold text-[#1A237E] dark:text-indigo-400">
-										{groupedStock} <span className="text-sm font-semibold">{selectedProduct.unit}</span>
+										{stockResolution.error ? 'Không xác định' : groupedStock} <span className="text-sm font-semibold">{selectedProduct.unit}</span>
 									</p>
+									{stockResolution.error && <p className="text-xs text-rose-600 mt-1">{stockResolution.error}</p>}
 								</div>
 							</div>
 						)}

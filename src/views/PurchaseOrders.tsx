@@ -6,6 +6,7 @@ import { generateTicketPng, dataURLtoBlob } from '../components/orderTicket/tick
 import { useOwner } from '../hooks/useOwner';
 import { useSuppliers } from '../hooks/useSuppliers';
 import { useProducts } from '../hooks/useProducts';
+import { commitProductCreationWithOpening, resolveInventoryStockProduct } from '../services/inventoryMovementService';
 import { usePurchaseOrders } from '../hooks/usePurchaseOrders';
 import { useSupplierDebts } from '../hooks/useSupplierDebts';
 import { useToast } from '../components/shared/Toast';
@@ -18,6 +19,8 @@ import { ProductSearchTable } from '../components/purchase/ProductSearchTable';
 import { PurchaseOrderSummary } from '../components/purchase/PurchaseOrderSummary';
 import { CachedImage } from '../components/shared/CachedImage';
 import { copyOrShareImage } from '../utils/imageSharing';
+import { beginOrReuseAction, classifyBatchError, clearPendingAction, getStableActionDocId } from '../services/actionIdempotency';
+import { PendingActionRecoveryBanner } from '../components/shared/PendingActionRecoveryBanner';
 
 
 
@@ -28,7 +31,7 @@ const PurchaseOrders = () => {
 	const { showToast } = useToast();
 	
 	const { suppliers, updateSupplier } = useSuppliers();
-	const { products, update, create } = useProducts({ ownerId: owner.ownerId, enabled: !!owner.ownerId });
+	const { products, update } = useProducts({ ownerId: owner.ownerId, enabled: !!owner.ownerId });
 	const { purchaseOrders, loading, addPurchaseOrder, deletePurchaseOrder, updatePurchaseOrder } = usePurchaseOrders();
 	const { addDebt } = useSupplierDebts();
 
@@ -38,6 +41,7 @@ const PurchaseOrders = () => {
 	const searchInputRef = useRef<HTMLInputElement>(null);
 
 	const [detailPO, setDetailPO] = useState<any | null>(null);
+	const poSubmitKeyRef = useRef<string | null>(null);
 	const [poZoom, setPoZoom] = useState(1);
 	const [deletingPO, setDeletingPO] = useState<string | null>(null); // PO đang chờ xác nhận xoá
 	const [cancellingPO, setCancellingPO] = useState<string | null>(null); // PO đang được xoá (loading)
@@ -498,12 +502,21 @@ const PurchaseOrders = () => {
 	};
 
 	const handleSelectProduct = (rowId: string, product: any) => {
+		let stockProduct: any;
+		try {
+			stockProduct = resolveInventoryStockProduct(product, products);
+		} catch (error: any) {
+			showToast(error?.message || 'Không thể xác định sản phẩm kho liên kết.', 'error');
+			return;
+		}
 		setItems(items.map(item => {
 			if (item.id === rowId) {
 				return {
 					...item,
 					productId: product.id,
+					stockProductId: stockProduct.id,
 					name: product.name,
+					unit: product.unit || '',
 					priceImport: product.priceImport || 0,
 					currentStock: product.stock || 0
 				};
@@ -519,13 +532,21 @@ const PurchaseOrders = () => {
 		try {
 			setIsSavingProduct(true);
 			// Thêm nhanh sản phẩm mới với các giá trị mặc định
-			const newProductId = await create({
-				name,
-				sku: `SP${Date.now().toString().slice(-6)}`,
-				priceImport: 0,
-				priceSell: 0,
-				stock: 0,
-				category: 'Chưa phân loại'
+			const newProductId = await commitProductCreationWithOpening(db, {
+				productData: {
+					name,
+					sku: '',
+					priceImport: 0,
+					priceSell: 0,
+					stock: 0,
+					category: 'Chưa phân loại',
+					unit: '',
+				},
+				openingQty: 0,
+				generateSku: true,
+				ownerId: owner.ownerId,
+				userId: auth.currentUser?.uid || '',
+				userName: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
 			});
 			
 			setItems(items.map(item => {
@@ -543,8 +564,8 @@ const PurchaseOrders = () => {
 			showToast("Đã thêm sản phẩm mới", "success");
 			setActiveRow(null);
 			setProductSearchQuery('');
-		} catch (error) {
-			showToast("Lỗi khi thêm sản phẩm", "error");
+		} catch (error: any) {
+			showToast(`Lỗi khi thêm sản phẩm: ${error?.message || 'Không xác định'}`, "error");
 		} finally {
 			setIsSavingProduct(false);
 		}
@@ -556,9 +577,28 @@ const PurchaseOrders = () => {
 			return;
 		}
 
-		const validItems = items.filter(i => i.productId && Number(i.qty) > 0);
-		if (validItems.length === 0) {
+		const selectedItems = items.filter(i => i.productId && Number(i.qty) > 0);
+		if (selectedItems.length === 0) {
 			showToast("Vui lòng chọn ít nhất 1 sản phẩm có số lượng > 0", "error");
+			return;
+		}
+		let validItems: any[];
+		try {
+			validItems = selectedItems.map((item) => {
+				const product = products.find((candidate: any) => candidate.id === item.productId);
+				const stockProduct = item.stockProductId
+					? products.find((candidate: any) => candidate.id === item.stockProductId)
+					: resolveInventoryStockProduct(product, products);
+				if (!product || !stockProduct) {
+					throw new Error(`Không thể xác định sản phẩm kho cho "${item.name || item.productId}".`);
+				}
+				if (String(product.unit || '').normalize('NFC').trim().toLowerCase() !== String(stockProduct.unit || '').normalize('NFC').trim().toLowerCase()) {
+					throw new Error(`Không thể dùng chung kho: đơn vị của "${product.name}" không khớp.`);
+				}
+				return { ...item, stockProductId: stockProduct.id, unit: item.unit || product.unit || '' };
+			});
+		} catch (error: any) {
+			showToast(error?.message || 'Dữ liệu sản phẩm nhập không hợp lệ.', 'error');
 			return;
 		}
 
@@ -585,18 +625,45 @@ const PurchaseOrders = () => {
 		try {
 			// 🔄 CHỈNH SỬA ĐƠN: Cập nhật thay vì tạo mới
 			if (editingPO) {
+				const priorMovementSnapshot = await getDocs(query(
+					collection(db, 'inventory_logs'),
+					where('ownerId', '==', owner.ownerId),
+					where('poId', '==', editingPO.id),
+				));
+				const oldNetByProduct: Record<string, number> = {};
+				for (const movementDoc of priorMovementSnapshot.docs) {
+					const movement = movementDoc.data();
+					const type = String(movement.type || '').toLowerCase();
+					const qty = Math.abs(Number(movement.qty || movement.change || 0));
+					const sign = ['import', 'in', 'po_import'].includes(type)
+						? 1
+						: ['export', 'out', 'po_cancel', 'po_export'].includes(type) ? -1 : 0;
+					if (movement.productId && sign) {
+						oldNetByProduct[movement.productId] = (oldNetByProduct[movement.productId] || 0) + sign * qty;
+					}
+				}
 				// Tính chênh lệch tồn kho
-				const oldItems: Record<string, number> = {};
-				(editingPO.items || []).forEach((item: any) => {
-					if (item.productId) oldItems[item.productId] = (oldItems[item.productId] || 0) + Number(item.qty || 0);
-				});
+				const oldItems: Record<string, number> = Object.keys(oldNetByProduct).length
+					? oldNetByProduct
+					: {};
+				if (Object.keys(oldItems).length === 0) {
+					(editingPO.items || []).forEach((item: any) => {
+						if (!item.productId) return;
+						const product = products.find((candidate: any) => candidate.id === item.productId);
+						const stockProductId = item.stockProductId ||
+							(product ? resolveInventoryStockProduct(product, products).id : item.productId);
+						oldItems[stockProductId] = (oldItems[stockProductId] || 0) + Number(item.qty || 0);
+					});
+				}
 				const newItems: Record<string, number> = {};
 				validItems.forEach(item => {
-					newItems[item.productId] = (newItems[item.productId] || 0) + Number(item.qty);
+					newItems[item.stockProductId] = (newItems[item.stockProductId] || 0) + Number(item.qty);
 				});
 
 				const allProductIds = [...new Set([...Object.keys(oldItems), ...Object.keys(newItems)])];
 
+				const poEditScope = `po_edit:${editingPO.id}`;
+				const poEditAction = beginOrReuseAction(poEditScope, { editingId: editingPO.id, orderData });
 				// Atomic transaction: PHẢI ĐỌC TẤT CẢ trước khi ghi bất kỳ gì
 				await runTransaction(db, async (transaction) => {
 					// ── BƯỚC 1: ĐỌC TẤT CẢ DOCS (bắt buộc trước mọi write) ──
@@ -619,10 +686,31 @@ const PurchaseOrders = () => {
 						const diff = newQty - oldQty;
 						if (diff !== 0) {
 							const data = snap.data();
-							const currentStock = Number(data.stock) || 0;
+							const item = validItems.find(v => v.stockProductId === pid);
 							transaction.update(productRefs[i], {
-								stock: currentStock + diff,
-								priceImport: newItems[pid] > 0 ? (validItems.find(v => v.productId === pid)?.priceImport ?? data.priceImport) : data.priceImport
+								stock: increment(diff),
+								priceImport: newItems[pid] > 0 ? (item?.priceImport ?? data.priceImport) : data.priceImport
+							});
+							const invLogRef = doc(db, 'inventory_logs', getStableActionDocId(poEditScope, poEditAction, `inv_${i}`));
+							transaction.set(invLogRef, {
+								ownerId: owner.ownerId,
+								productId: pid,
+								originProductId: item?.productId || pid,
+								unit: item?.unit || data.unit || '',
+								productName: item?.name || data.name || pid,
+								poId: editingPO.id,
+								orderId: editingPO.id,
+								referenceType: 'purchase_order',
+								referenceId: editingPO.id,
+								referenceLineId: `${poEditAction.actionId}:line:${i}:${pid}`,
+								type: diff > 0 ? 'import' : 'export',
+								direction: diff > 0 ? 'in' : 'out',
+								qty: Math.abs(diff),
+								change: Math.abs(diff),
+								note: `Sửa đơn nhập - PO #${editingPO.id.slice(0, 8)} (chênh lệch ${diff > 0 ? '+' : ''}${diff})`,
+								priceImport: Number(item?.priceImport || 0),
+								user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
+								createdAt: poEditAction.fixedTimestamp,
 							});
 						}
 					}
@@ -640,7 +728,7 @@ const PurchaseOrders = () => {
 
 					if (debtDiff !== 0) {
 						transaction.update(supplierRef, {
-							totalDebt: (supplierData.totalDebt || 0) + debtDiff
+							totalDebt: increment(debtDiff)
 						});
 					}
 
@@ -668,38 +756,22 @@ const PurchaseOrders = () => {
 
 					transaction.update(poRef, {
 						...orderData,
-						updatedAt: serverTimestamp()
+						updatedAt: poEditAction.fixedTimestamp
 					});
-				});
-
-				// Ghi inventory logs cho chênh lệch (ngoài transaction)
-				await Promise.all(allProductIds.map(async (pid) => {
-					const oldQty = oldItems[pid] || 0;
-					const newQty = newItems[pid] || 0;
-					const diff = newQty - oldQty;
-					if (diff === 0) return;
-					const item = validItems.find(v => v.productId === pid);
-					await inventoryService.addLog({
-						ownerId: owner.ownerId,
-						productId: pid,
-						productName: item?.name || pid,
-						type: diff > 0 ? 'import' : 'export',
-						qty: Math.abs(diff),
-						change: Math.abs(diff),
-						note: `Sửa đơn nhập - PO #${editingPO.id.slice(0, 8)} (chênh lệch ${diff > 0 ? '+' : ''}${diff})`,
-						priceImport: Number(item?.priceImport || 0),
-					}).catch(e => console.warn('Inventory log failed:', e));
-				}));
+				}, { idempotencyKey: poEditAction.actionId, pendingScope: poEditScope });
+				clearPendingAction(poEditScope);
 
 				resetEditForm();
 				return;
 			}
 
+			const poCreateScope = 'po_create';
+			const poCreateAction = beginOrReuseAction(poCreateScope, orderData);
 			// ─── P0 FIX: Atomic Firestore transaction ───
 			// Tất cả các bước (tạo PO + update stock + tạo debt + update totalDebt) chạy trong 1 transaction
 			const orderId = await runTransaction(db, async (transaction) => {
 				// Đọc tất cả product docs + supplier doc trước khi ghi (yêu cầu của Firestore transaction)
-				const productRefs = validItems.map(item => doc(db, 'products', item.productId));
+				const productRefs = validItems.map(item => doc(db, 'products', item.stockProductId));
 				const productSnaps = await Promise.all(productRefs.map(ref => transaction.get(ref)));
 
 				const supplierRef = doc(db, 'suppliers', selectedSupplier.id);
@@ -707,36 +779,53 @@ const PurchaseOrders = () => {
 				const supplierData = supplierSnap.data() || {};
 
 				// 1. Tạo Purchase Order document
-				const poRef = doc(collection(db, 'purchase_orders'));
-				const poId = poRef.id;
+				const poId = getStableActionDocId(poCreateScope, poCreateAction, 'po');
+				const poRef = doc(db, 'purchase_orders', poId);
 				transaction.set(poRef, {
 					...orderData,
 					ownerId: owner.ownerId,
-					createdAt: serverTimestamp(),
+					createdAt: poCreateAction.fixedTimestamp,
 					createdBy: owner.ownerId
 				});
 
-				// 2. Cập nhật Tồn kho + Giá nhập từng SP
+				// 2. Cập nhật Tồn kho + Giá nhập từng SP + Ghi inventory_logs atomic trong cùng transaction
 				for (let i = 0; i < validItems.length; i++) {
 					const item = validItems[i];
 					const snap = productSnaps[i];
 					if (!snap.exists()) continue;
-					const productData = snap.data();
-					const oldStock = Number(productData.stock) || 0;
-					const newStock = oldStock + Number(item.qty);
+					const qty = Number(item.qty) || 0;
 					transaction.update(productRefs[i], {
-						stock: newStock,
+						stock: increment(qty),
 						priceImport: Number(item.priceImport)
 					});
 
-					// 3. P1: Ghi inventory_logs (không atomic được vì transaction ko hỗ trợ addDoc trực tiếp)
-					// Sẽ ghi sau transaction
+					const invLogRef = doc(db, 'inventory_logs', getStableActionDocId(poCreateScope, poCreateAction, `inv_${i}`));
+					transaction.set(invLogRef, {
+						ownerId: owner.ownerId,
+						productId: item.stockProductId,
+						originProductId: item.productId,
+						unit: item.unit || '',
+						productName: item.name,
+						poId,
+						orderId: poId,
+						referenceType: 'purchase_order',
+						referenceId: poId,
+						referenceLineId: `${poCreateAction.actionId}:line:${i}:${item.stockProductId}`,
+						type: 'import',
+						direction: 'in',
+						qty,
+						change: qty,
+						note: `Nhập hàng từ ${selectedSupplier.name} - PO #${poId.slice(0, 8)}`,
+						priceImport: Number(item.priceImport),
+						user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
+						createdAt: poCreateAction.fixedTimestamp,
+					});
 				}
 
 				// 4. Tạo công nợ + Cập nhật totalDebt của NCC
 				// Luôn ghi nhận tổng tiền đơn hàng (totalAmount) là tăng nợ
 				if (totalAmount > 0) {
-					const debtRef = doc(collection(db, 'supplier_debts'));
+					const debtRef = doc(db, 'supplier_debts', getStableActionDocId(poCreateScope, poCreateAction, 'sup_debt'));
 					transaction.set(debtRef, {
 						ownerId: owner.ownerId,
 						supplierId: selectedSupplier.id,
@@ -746,65 +835,51 @@ const PurchaseOrders = () => {
 						note: `Nhập hàng - PO #${poId.slice(0, 8)}`,
 						orderId: poId,
 						createdBy: owner.ownerId,
-						createdAt: serverTimestamp()
+						createdAt: poCreateAction.fixedTimestamp
 					});
 				}
 
 				// Nếu có thanh toán ngay lúc nhập hàng -> Ghi nhận thanh toán
 				if (paidNum > 0) {
-					const paymentRef = doc(collection(db, 'supplier_debts'));
+					const paymentRef = doc(db, 'supplier_debts', getStableActionDocId(poCreateScope, poCreateAction, 'sup_pay'));
 					transaction.set(paymentRef, {
 						ownerId: owner.ownerId,
 						supplierId: selectedSupplier.id,
 						supplierName: selectedSupplier.name,
 						type: 'payment',
-						amount: paidAmount,
+						amount: paidNum,
 						note: `Thanh toán ngay lúc nhập hàng - PO #${poId.slice(0, 8)}`,
 						orderId: poId,
 						createdBy: owner.ownerId,
-						createdAt: serverTimestamp()
+						createdAt: poCreateAction.fixedTimestamp
 					});
 				}
 
 				if (unpaidAmount !== 0) {
 					transaction.update(supplierRef, {
-						totalDebt: (supplierData.totalDebt || 0) + unpaidAmount
+						totalDebt: increment(unpaidAmount)
 					});
 				}
 
 				return poId;
-			});
-
-			// P1 #3: Ghi inventory_logs sau transaction (không thể trong transaction)
-			const logPromises = validItems.map(async (item) => {
-				const product = products.find(p => p.id === item.productId);
-				await inventoryService.addLog({
-					ownerId: owner.ownerId,
-					productId: item.productId,
-					productName: item.name,
-					type: 'import',
-					qty: Number(item.qty),
-					change: Number(item.qty),
-					note: `Nhập hàng từ ${selectedSupplier.name} - PO #${orderId.slice(0, 8)}`,
-					priceImport: Number(item.priceImport),
-					beforeStock: product?.stock || 0,
-					afterStock: (product?.stock || 0) + Number(item.qty)
-				});
-			});
-			// Fire-and-forget inventory logs (non-critical)
-			Promise.all(logPromises).catch(e => console.warn('Inventory logs failed:', e));
-
-			// If paidAmount > 0, we should record a payment transaction too, but to keep it simple, it's just "tiền trả ngay".
+			}, { idempotencyKey: poCreateAction.actionId, pendingScope: poCreateScope });
+			clearPendingAction(poCreateScope);
 
 			resetEditForm();
 		} catch (error: any) {
+			const poScope = editingPO ? `po_edit:${editingPO.id}` : 'po_create';
+			const classified = classifyBatchError(error);
+			if (classified.shouldClearPending) {
+				clearPendingAction(poScope);
+			}
 			console.error('Submit PO error:', error);
-			showToast(`Có lỗi xảy ra: ${error?.message || 'Không xác định'}`, "error");
+			showToast(classified.message, classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning');
 		}
 	};
 
 	// Reset form sau khi tạo hoặc sửa đơn
 	const resetEditForm = () => {
+		poSubmitKeyRef.current = null;
 		setEditingPO(null);
 		setSelectedSupplier(null);
 		setOrderNote('');
@@ -847,56 +922,112 @@ const PurchaseOrders = () => {
 		setDeletingPO(null);
 		setCancellingPO(po.id); // Hiện loading ngay
 
+		const cancelScope = `po_cancel:${po.id}`;
 		try {
-			// 1. Xoá PO NGAY LẬP TỨC
-			await deletePurchaseOrder(po.id);
+			const action = beginOrReuseAction(cancelScope, { poId: po.id });
+			const batch = writeBatch(db, { idempotencyKey: action.actionId, pendingScope: cancelScope });
+			const movementSnapshot = await getDocs(query(
+				collection(db, 'inventory_logs'),
+				where('ownerId', '==', owner.ownerId),
+				where('poId', '==', po.id),
+			));
+			const netByProduct = new Map<string, { qty: number; productName: string; originProductId: string; unit: string }>();
+			for (const movementDoc of movementSnapshot.docs) {
+				const movement = movementDoc.data();
+				const type = String(movement.type || '').toLowerCase();
+				const qty = Math.abs(Number(movement.qty || movement.change || 0));
+				const sign = ['import', 'in', 'po_import'].includes(type)
+					? 1
+					: ['export', 'out', 'po_cancel', 'po_export'].includes(type) ? -1 : 0;
+				if (!movement.productId || !sign || qty <= 0) continue;
+				const id = String(movement.productId);
+				const prior = netByProduct.get(id) || {
+					qty: 0,
+					productName: movement.productName || 'Sản phẩm',
+					originProductId: movement.originProductId || id,
+					unit: movement.unit || '',
+				};
+				prior.qty += sign * qty;
+				netByProduct.set(id, prior);
+			}
+			const validItems = netByProduct.size > 0
+				? Array.from(netByProduct.entries())
+					.filter(([, movement]) => movement.qty > 0)
+					.map(([productId, movement]) => ({
+						productId,
+						stockProductId: productId,
+						originProductId: movement.originProductId,
+						name: movement.productName,
+						unit: movement.unit,
+						qty: movement.qty,
+					}))
+				: (po.items || []).filter((item: any) => item.productId).map((item: any) => {
+					const product = products.find((candidate: any) => candidate.id === item.productId);
+					const stockProductId = item.stockProductId ||
+						(product ? resolveInventoryStockProduct(product, products).id : item.productId);
+					return { ...item, stockProductId, originProductId: item.productId };
+				});
+
+			// 1. Hoàn kho + ghi inventory_logs trong cùng atomic batch
+			validItems.forEach((item: any, idx: number) => {
+				const qty = Math.abs(Number(item.qty || 0));
+				if (qty <= 0) return;
+				const stockProductId = item.stockProductId || item.productId;
+				batch.update(doc(db, 'products', stockProductId), { stock: increment(-qty) });
+				const invLogRef = doc(db, 'inventory_logs', getStableActionDocId(cancelScope, action, `inv_${idx}`));
+				batch.set(invLogRef, {
+					ownerId: owner.ownerId,
+					productId: stockProductId,
+					originProductId: item.originProductId || item.productId,
+					unit: item.unit || '',
+					productName: item.name || stockProductId,
+					poId: po.id,
+					orderId: po.id,
+					referenceType: 'purchase_order',
+					referenceId: po.id,
+					referenceLineId: `${action.actionId}:line:${idx}:${stockProductId}`,
+					type: 'po_cancel',
+					direction: 'out',
+					qty,
+					change: qty,
+					note: `Huỷ đơn nhập - PO #${po.id.slice(0, 8)}`,
+					user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
+					createdAt: action.fixedTimestamp,
+				});
+			});
+
+			// 2. Xoá công nợ NCC liên quan + giảm totalDebt trong cùng batch
+			if (po.supplierId) {
+				const debtQuery = query(
+					collection(db, 'supplier_debts'),
+					where('ownerId', '==', owner.ownerId),
+					where('orderId', '==', po.id)
+				);
+				const debtSnapshot = await getDocs(debtQuery);
+				debtSnapshot.docs.forEach(d => batch.delete(d.ref));
+
+				if ((po.debtAmount || 0) !== 0) {
+					batch.update(doc(db, 'suppliers', po.supplierId), {
+						totalDebt: increment(-Number(po.debtAmount || 0))
+					});
+				}
+			}
+
+			// 3. Xoá PO trong cùng atomic batch (nếu batch lỗi, PO không bị xoá mất)
+			batch.delete(doc(db, 'purchase_orders', po.id));
+
+			await batch.commit();
+			clearPendingAction(cancelScope);
 			setCancellingPO(null);
 			showToast('✅ Đã huỷ đơn nhập hàng', 'success');
-
-			// 2+3. Rollback stock + xoá công nợ gốc chạy ngầm (không block UI)
-			const validItems = (po.items || []).filter((item: any) => item.productId);
-			
-			// Stock rollback ngầm
-			if (validItems.length > 0) {
-				for (let i = 0; i < validItems.length; i += 500) {
-					const batch = writeBatch(db);
-					const chunk = validItems.slice(i, i + 500);
-					for (const item of chunk) {
-						batch.update(doc(db, 'products', item.productId), { stock: increment(-Number(item.qty || 0)) });
-					}
-					batch.commit().catch(e => console.warn('Stock rollback failed:', e));
-				}
-			}
-			
-			// Xoá công nợ gốc (thay vì tạo offset payment/cancellation như cũ)
-			if ((po.debtAmount || 0) > 0 && po.supplierId) {
-				try {
-					// Tìm bản ghi nợ gốc theo orderId
-					const debtQuery = query(
-						collection(db, 'supplier_debts'),
-						where('ownerId', '==', owner.ownerId),
-						where('orderId', '==', po.id),
-						where('type', '==', 'debt_increase')
-					);
-					const debtSnapshot = await getDocs(debtQuery);
-					
-					// Xoá tất cả bản ghi nợ liên quan đến PO này
-					const deletePromises = debtSnapshot.docs.map(d => deleteDoc(d.ref));
-					await Promise.all(deletePromises);
-					
-					// Cập nhật totalDebt của NCC
-					const supplierRef = doc(db, 'suppliers', po.supplierId);
-					await updateDoc(supplierRef, {
-						totalDebt: increment(-po.debtAmount)
-					});
-				} catch (e) {
-					console.warn('Debt cleanup failed:', e);
-				}
-			}
 		} catch (error: any) {
+			const classified = classifyBatchError(error);
+			if (classified.shouldClearPending) {
+				clearPendingAction(cancelScope);
+			}
 			setCancellingPO(null);
 			console.error('Cancel PO error:', error);
-			showToast(`Lỗi khi huỷ: ${error.message || 'Không xác định'}`, 'error');
+			showToast(classified.message, classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning');
 		}
 	};
 
@@ -911,6 +1042,19 @@ const PurchaseOrders = () => {
 	return (
 		<>
 		<div className="h-full flex flex-col relative pb-24 lg:pb-0">
+			<PendingActionRecoveryBanner
+				scopePrefixes={['po_create', 'po_edit:', 'po_cancel:']}
+				title="Đơn nhập hàng đang chờ xác nhận từ phiên trước"
+				showToast={showToast}
+				onRecovered={() => {
+					import('../services/firebase').then(m => {
+						m.refreshCollection('purchase_orders');
+						m.refreshCollection('products');
+						m.refreshCollection('suppliers');
+						m.refreshCollection('supplier_debts');
+					});
+				}}
+			/>
 			{/* Header */}
 			<div className="sticky top-0 z-40 bg-[#f8f9fa] dark:bg-slate-950 pb-4">
 				<div className="flex flex-col gap-4">

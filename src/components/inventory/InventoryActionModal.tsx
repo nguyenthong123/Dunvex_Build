@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { updateDoc, doc, collection, addDoc, serverTimestamp } from '../../services/firebase';
 import { db, auth } from '../../services/firebase';
+import { commitManualInventoryMovements, resolveInventoryStockProduct } from '../../services/inventoryMovementService';
+import { classifyBatchError } from '../../services/actionIdempotency';
 import { useToast } from '../shared/Toast';
 
 interface InventoryActionModalProps {
@@ -92,34 +93,20 @@ const InventoryActionModal: React.FC<InventoryActionModalProps> = ({ show, onClo
 			const actionLabel = type === 'import' ? 'Nhập kho' : 'Xuất kho';
 			const userName = auth?.currentUser?.displayName || auth?.currentUser?.email || 'Unknown';
 
-			// Ensure ownerId is set
-
-			// Write ONE inventory_log per product (matching flat structure used by stats calculator)
-			for (const item of selectedItems) {
-				const qty = parseFloat(item.quantity) || 0;
-				const newStock = type === 'import'
-					? Number((Number(item.product.stock) + qty).toFixed(3))
-					: Number((Number(item.product.stock) - qty).toFixed(3));
-
-				const logEntry = {
-					productId: item.product.id,
-					productName: item.product.name,
-					sku: item.product.sku || '',
-					unit: item.product.unit || '',
-					qty: qty,
-					type: type,
-					action: actionLabel,
-					previousStock: Number(item.product.stock),
-					newStock: newStock,
-					note: note,
-					createdAt: serverTimestamp(),
-					ownerId: owner.ownerId,
-					user: userName
-				};
-
-				await addDoc(collection(db, 'inventory_logs'), logEntry);
-				await updateDoc(doc(db, 'products', item.product.id), { stock: newStock });
-			}
+			await commitManualInventoryMovements(db, {
+				type,
+				items: selectedItems.map(item => ({
+					product: {
+						...item.product,
+						stockProductId: resolveInventoryStockProduct(item.product, products).id,
+						originProductId: item.product.id,
+					},
+					quantity: parseFloat(item.quantity) || 0,
+				})),
+				note,
+				ownerId: owner.ownerId,
+				userName,
+			});
 
 			showToast(`Đã lưu phiếu ${actionLabel.toLowerCase()} thành công!`, 'success');
 			onClose();
@@ -128,7 +115,8 @@ const InventoryActionModal: React.FC<InventoryActionModalProps> = ({ show, onClo
 
 		} catch (error: any) {
 			console.error('[InventoryAction] Error:', error);
-			showToast('Lỗi khi lưu: ' + (error?.message || 'Không xác định'), 'error');
+			const classified = classifyBatchError(error);
+			showToast(classified.message, classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning');
 		} finally {
 			setLoading(false);
 		}

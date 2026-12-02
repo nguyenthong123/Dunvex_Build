@@ -1,6 +1,7 @@
 import { localDb } from './localDb/localDatabase';
 import { getCurrentSessionUser, getSessionToken } from './sqliteSession';
 import { apiUrl } from './apiClient';
+import { isNativeApp } from '../utils/platform';
 
 export interface AppLicenseCertificate {
   licenseId: string;
@@ -59,6 +60,8 @@ class LicenseService {
   private initialized = false;
 
   constructor() {
+    if (!isNativeApp()) return;
+
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
         void this.refreshLicense(true);
@@ -82,6 +85,7 @@ class LicenseService {
   }
 
   private async init() {
+    if (!isNativeApp()) return;
     if (this.initialized) return;
     this.initialized = true;
 
@@ -242,6 +246,7 @@ class LicenseService {
    * Fetch latest signed certificate from server (when online)
    */
   public async refreshLicense(forceOnline = false): Promise<boolean> {
+    if (!isNativeApp()) return false;
     if (typeof navigator !== 'undefined' && !navigator.onLine && !forceOnline) {
       return false;
     }

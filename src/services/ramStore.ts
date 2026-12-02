@@ -47,6 +47,26 @@ export class RAMStore {
   private collections = new Map<string, Map<string, any>>();
   private listeners = new Map<string, Set<(docs: any[]) => void>>();
   private initializedCollections = new Set<string>();
+  private documentTokens = new WeakMap<object, symbol>();
+
+  private tokenFor(document: object): symbol {
+    let token = this.documentTokens.get(document);
+    if (!token) {
+      token = Symbol();
+      this.documentTokens.set(document, token);
+    }
+    return token;
+  }
+
+  public getDocumentToken(colName: string, id: string): symbol | null {
+    const document = this.collections.get(colName)?.get(id);
+    return document ? this.tokenFor(document) : null;
+  }
+
+  public isDocumentTokenCurrent(colName: string, id: string, token: symbol | null): boolean {
+    const document = this.collections.get(colName)?.get(id);
+    return document ? this.tokenFor(document) === token : token === null;
+  }
 
   /**
    * Get total documents in memory across all collections

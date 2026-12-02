@@ -60,7 +60,7 @@ export default function TrashView() {
         try {
           await Promise.all(expiredItems.map(it => purgeTrashItem(it.id)));
 
-          fetch('https://34-133-127-214.nip.io/webhook/dunvex-events', {
+          fetch('https://34-169-201-51.sslip.io/webhook/dunvex-events', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -98,7 +98,7 @@ export default function TrashView() {
       setSelectedItem(null);
 
       // Bắn webhook Telegram sang n8n
-      fetch('https://34-133-127-214.nip.io/webhook/dunvex-events', {
+      fetch('https://34-169-201-51.sslip.io/webhook/dunvex-events', {
 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

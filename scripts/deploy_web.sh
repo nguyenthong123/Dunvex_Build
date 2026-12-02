@@ -25,7 +25,8 @@ npm run build
 node scripts/release_channel.js publish web "$WEB_BUILD_NUMBER" "${1:-Web release}"
 
 PACKAGE="/tmp/dunvex-web-release.tar.gz"
-tar -czf "$PACKAGE" dist server/releases/web.json
+# Package application code explicitly; never include local databases or Native releases.
+tar -czf "$PACKAGE" dist server/releases/web.json server.js server/package.json server/*.js server/routes/*.js
 scp -o StrictHostKeyChecking=no -i "$SSH_KEY" "$PACKAGE" "$VPS_USER@$VPS_IP:/tmp/dunvex-web-release.tar.gz"
 ssh -o StrictHostKeyChecking=no -i "$SSH_KEY" "$VPS_USER@$VPS_IP" "VPS_DIR='$VPS_DIR' bash -s" <<'EOF'
 set -euo pipefail
@@ -36,8 +37,11 @@ tar -xzf /tmp/dunvex-web-release.tar.gz -C "$STAGE_DIR"
 rm -rf dist
 mv "$STAGE_DIR/dist" dist
 mv "$STAGE_DIR/server/releases/web.json" server/releases/web.json
+cp "$STAGE_DIR/server.js" server.js
+cp -r "$STAGE_DIR/server"/* server/
 rm -f /tmp/dunvex-web-release.tar.gz
+pm2 reload dunvex-server || pm2 restart dunvex-server
 EOF
 rm -f "$PACKAGE"
 
-echo "✅ Web-only build $WEB_BUILD_NUMBER deployed. App packages and app release channels were not changed."
+echo "✅ Web build $WEB_BUILD_NUMBER and backend code deployed. App packages and Native release channels were not changed."

@@ -2,11 +2,19 @@ import { useState, useEffect, lazy, Suspense } from 'react';
 import { Routes, Route, Navigate, Outlet } from 'react-router-dom';
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
-import { onSQLiteAuthStateChanged } from './services/sqliteSession';
+import {
+  getCurrentSessionUser,
+  getSQLiteSessionGeneration,
+  isCurrentSQLiteSession,
+  onSQLiteAuthStateChanged,
+  setSQLiteSession,
+} from './services/sqliteSession';
 import { auth } from './services/firebase';
 import { apiUrl, setApiCredentials, setupSSE } from './services/apiClient';
 import { clearSQLiteSession, getSessionToken } from './services/sqliteSession';
 import { syncEngine } from './services/syncEngine';
+import { ramStore } from './services/ramStore';
+import { refreshCollection } from './services/fakeFirestore';
 import { useSwipeBack } from './hooks/useSwipeBack';
 import { routeModules } from './routeModules';
 
@@ -143,11 +151,13 @@ function App() {
 
   // Đồng bộ phiên người dùng tập trung, đảm bảo lưu đủ ownerId và dữ liệu trước khi hoàn tất loading
   // SQLite owns the session and tenant mapping; never create a user in the client.
-  const syncUserSession = async (user: any) => {
+  const syncUserSession = async (user: any, generation: number, isStillMounted: () => boolean) => {
+    const token = getSessionToken();
+    const isCurrent = () =>
+      isCurrentSQLiteSession(generation, token, String(user?.uid || '')) && isStillMounted();
     try {
-      const token = getSessionToken();
       if (!token) {
-        if (user) {
+        if (user && isCurrent()) {
           setCurrentUser(user);
           setApiCredentials('', user.ownerId || user.uid);
         }
@@ -159,30 +169,49 @@ function App() {
       });
       if (response.status === 401) {
         // Only clear if server actively revoked the session
+        if (!isCurrent()) return getCurrentSessionUser();
         clearSQLiteSession();
         setCurrentUser(null);
         return null;
       }
       if (!response.ok) {
         // Network or server temporary issue: keep local valid session
-        if (user) {
+        if (user && isCurrent()) {
           setCurrentUser(user);
           setApiCredentials('', user.ownerId || user.uid);
         }
         return user;
       }
       const result = await response.json();
+      if (!isCurrent()) return getCurrentSessionUser();
       const sessionUser = result.user;
-      if (sessionUser?.uid && sessionUser?.ownerId) {
-        setApiCredentials('', sessionUser.ownerId);
-        localStorage.setItem('dunvex_user_session', JSON.stringify(sessionUser));
-        setCurrentUser(sessionUser);
+      if (sessionUser?.uid) {
+        const resolvedOwnerId = sessionUser.ownerId || sessionUser.uid;
+        setApiCredentials('', resolvedOwnerId);
+        const currentSession = getCurrentSessionUser();
+        const verifiedSession = { ...sessionUser, ownerId: resolvedOwnerId };
+        if (JSON.stringify(currentSession) !== JSON.stringify(verifiedSession)) {
+          setSQLiteSession(verifiedSession, token, verifiedSession.expiresAt);
+        } else {
+          setCurrentUser(verifiedSession);
+        }
+
+        // Trên Web: nếu ownerId thay đổi hoặc các bảng chính đang rỗng, kéo lại từ VPS SQLite
+        if (!isNativeApp()) {
+          const mainCollections = ['orders', 'products', 'customers', 'settings', 'users'];
+          const hasEmptyCollection = mainCollections.some(col => ramStore.getCollectionMap(col).size === 0);
+          if (hasEmptyCollection) {
+            mainCollections.forEach(col => {
+              refreshCollection(col).catch(() => {});
+            });
+          }
+        }
         return sessionUser;
       }
       return user;
     } catch {
       // Offline-First: Keep user logged in with cached SQLite credentials
-      if (user) {
+      if (user && isCurrent()) {
         setCurrentUser(user);
         setApiCredentials('', user.ownerId || user.uid);
       }
@@ -198,12 +227,8 @@ function App() {
     const handleLogoutEvent = () => {
       setCurrentUser(null);
       setApiCredentials('', '');
-      import('./services/licenseService').then(({ licenseService }) => licenseService.clearLicense()).catch(() => {});
-    };
-    const handleLoginEvent = (e: CustomEvent) => {
-      if (e.detail) {
-        setCurrentUser(e.detail);
-        import('./services/licenseService').then(({ licenseService }) => licenseService.refreshLicense(true)).catch(() => {});
+      if (isNativeApp()) {
+        import('./services/licenseService').then(({ licenseService }) => licenseService.clearLicense()).catch(() => {});
       }
     };
     const checkForPlatformUpdate = async (manual: boolean) => {
@@ -320,7 +345,6 @@ function App() {
     };
 
     window.addEventListener('dunvex_logout', handleLogoutEvent);
-    window.addEventListener('dunvex_login', handleLoginEvent as EventListener);
     window.addEventListener('check_app_updates', handleCheckUpdates as EventListener);
     window.addEventListener('app_updated_ready', handleAppUpdatedReady as EventListener);
     window.addEventListener('apk_download_error', handleApkDownloadError as EventListener);
@@ -337,30 +361,23 @@ function App() {
       if (user) {
         setCurrentUser(user);
         setApiCredentials('', user.ownerId || user.uid);
+        // Mở khóa render Router ngay lập tức trên cả Web và Native App để tải song song chunk giao diện + dữ liệu
+        setAuthLoading(false);
+        void syncUserSession(user, getSQLiteSessionGeneration(), () => isMounted);
         if (isNativeApp()) {
-          // Native can open from its persisted session and validate with the VPS in the background.
-          setAuthLoading(false);
-          void syncUserSession(user);
-        } else {
-          try {
-            await syncUserSession(user);
-          } catch {
-            // offline mode
-          }
+          import('./services/licenseService').then(({ licenseService }) => licenseService.refreshLicense(false)).catch(() => {});
         }
-        import('./services/licenseService').then(({ licenseService }) => licenseService.refreshLicense(false)).catch(() => {});
         setupSSE().catch(() => {});
       } else {
         handleNoUser();
+        if (isMounted) setAuthLoading(false);
       }
-      if (isMounted) setAuthLoading(false);
     });
 
     return () => {
       isMounted = false;
       if (unsubAuth) unsubAuth();
       window.removeEventListener('dunvex_logout', handleLogoutEvent);
-      window.removeEventListener('dunvex_login', handleLoginEvent as EventListener);
       window.removeEventListener('check_app_updates', handleCheckUpdates as EventListener);
       window.removeEventListener('app_updated_ready', handleAppUpdatedReady as EventListener);
       window.removeEventListener('apk_download_error', handleApkDownloadError as EventListener);

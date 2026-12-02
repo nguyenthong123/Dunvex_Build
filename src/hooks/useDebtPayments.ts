@@ -20,6 +20,12 @@ import {
 import { useToast } from '../components/shared/Toast';
 import { notifyDebtPaymentEvent } from '../utils/telegramNotify';
 import { getTodayString } from '../utils/dateUtils';
+import {
+  beginOrReuseAction,
+  classifyBatchError,
+  clearPendingAction,
+  getStableActionDocId,
+} from '../services/actionIdempotency';
 
 
 export interface PaymentData {
@@ -155,37 +161,49 @@ export function useDebtPayments({
     };
 
     setIsSubmitting(true);
+    const actionScope = editingPaymentId ? `payment_edit:${editingPaymentId}` : 'payment_create';
     try {
-      const batch = writeBatch(db);
-      const diffAmount = editingPaymentId
-        ? Number(finalPaymentData.amount) -
-          (Number(payments.find((p) => p.id === editingPaymentId)?.amount) || 0)
-        : Number(finalPaymentData.amount);
+      const existingPayment = editingPaymentId
+        ? payments.find((p) => p.id === editingPaymentId)
+        : null;
+      const oldAmount = Number(existingPayment?.amount) || 0;
+      const newAmount = Number(finalPaymentData.amount) || 0;
+      const oldCustomerId = String(existingPayment?.customerId || '');
+      const diffAmount = editingPaymentId ? newAmount - oldAmount : newAmount;
+
+      const action = beginOrReuseAction(actionScope, {
+        editingPaymentId: editingPaymentId || null,
+        oldAmount,
+        oldCustomerId,
+        finalPaymentData,
+      });
+      const batch = writeBatch(db, { idempotencyKey: action.actionId, pendingScope: actionScope });
 
       let newPaymentId = editingPaymentId;
 
       if (editingPaymentId) {
         batch.update(doc(db, 'payments', editingPaymentId), {
           ...finalPaymentData,
-          updatedAt: Timestamp.now(),
+          updatedAt: action.fixedTimestamp,
         });
 
         // Log Update Payment
-        const auditRef = doc(collection(db, 'audit_logs'));
+        const auditRef = doc(db, 'audit_logs', getStableActionDocId(actionScope, action, 'audit'));
         batch.set(auditRef, {
           action: 'Cập nhật phiếu thu',
           user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
           userId: auth.currentUser?.uid || '',
           ownerId: ownerId,
           details: `Đã cập nhật thu ${paymentData.amount.toLocaleString('vi-VN')} đ từ ${paymentData.customerName}`,
-          createdAt: serverTimestamp(),
+          createdAt: action.fixedTimestamp,
         });
       } else {
-        const paymentRef = doc(collection(db, 'payments'));
-        newPaymentId = paymentRef.id;
+        const paymentId = getStableActionDocId(actionScope, action, 'payment');
+        const paymentRef = doc(db, 'payments', paymentId);
+        newPaymentId = paymentId;
         batch.set(paymentRef, {
-          ...paymentData,
-          createdAt: Timestamp.now(),
+          ...finalPaymentData,
+          createdAt: action.fixedTimestamp,
           ownerId: ownerId,
           ownerEmail: ownerEmail,
           createdBy: auth.currentUser?.uid,
@@ -193,39 +211,93 @@ export function useDebtPayments({
         });
 
         // Log New Payment
-        const auditRef = doc(collection(db, 'audit_logs'));
+        const auditRef = doc(db, 'audit_logs', getStableActionDocId(actionScope, action, 'audit'));
         batch.set(auditRef, {
           action: 'Ghi nhận thu nợ',
           user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
           userId: auth.currentUser?.uid || '',
           ownerId: ownerId,
-          details: `Đã thu ${paymentData.amount.toLocaleString('vi-VN')} đ từ ${paymentData.customerName}`,
-          createdAt: serverTimestamp(),
+          details: `Đã thu ${finalPaymentData.amount.toLocaleString('vi-VN')} đ từ ${finalPaymentData.customerName}`,
+          createdAt: action.fixedTimestamp,
         });
       }
 
       // Update Debt (chỉ cho khách có thật, bỏ qua "Khách vãng lai")
-      if (paymentData.customerId && diffAmount !== 0 && !paymentData.customerId.startsWith('guest_')) {
-        batch.update(doc(db, 'customers', paymentData.customerId), {
+      const isCustomerChanged =
+        Boolean(editingPaymentId) &&
+        Boolean(oldCustomerId) &&
+        oldCustomerId !== resolvedCustomerId;
+
+      if (isCustomerChanged) {
+        if (!oldCustomerId.startsWith('guest_') && oldAmount !== 0) {
+          batch.update(doc(db, 'customers', oldCustomerId), {
+            debt: increment(oldAmount),
+            totalDebt: increment(oldAmount),
+            totalPaymentsAmount: increment(-oldAmount),
+            updatedAt: action.fixedTimestamp,
+          });
+          const revDebtRef = doc(db, 'debts', getStableActionDocId(actionScope, action, 'debt_rev'));
+          batch.set(revDebtRef, {
+            customerId: oldCustomerId,
+            customerName: existingPayment?.customerName || '',
+            type: 'payment_reversal',
+            amount: Math.abs(oldAmount),
+            paymentId: newPaymentId || '',
+            method: finalPaymentData.paymentMethod || 'Chuyển khoản',
+            note: `Đổi khách phiếu thu - hoàn nợ khách cũ sang ${finalPaymentData.customerName}`,
+            ownerId: ownerId || '',
+            createdBy: auth.currentUser?.uid || '',
+            createdAt: action.fixedTimestamp,
+          });
+        }
+        if (resolvedCustomerId && !resolvedCustomerId.startsWith('guest_') && newAmount !== 0) {
+          batch.update(doc(db, 'customers', resolvedCustomerId), {
+            debt: increment(-newAmount),
+            totalDebt: increment(-newAmount),
+            totalPaymentsAmount: increment(newAmount),
+            updatedAt: action.fixedTimestamp,
+          });
+          const newDebtRef = doc(db, 'debts', getStableActionDocId(actionScope, action, 'debt_new'));
+          batch.set(newDebtRef, {
+            customerId: resolvedCustomerId,
+            customerName: finalPaymentData.customerName,
+            type: 'payment',
+            amount: Math.abs(newAmount),
+            paymentId: newPaymentId || '',
+            method: finalPaymentData.paymentMethod || 'Chuyển khoản',
+            note: finalPaymentData.note || 'Đổi khách phiếu thu - ghi nhận thu nợ',
+            ownerId: ownerId || '',
+            createdBy: auth.currentUser?.uid || '',
+            createdAt: action.fixedTimestamp,
+          });
+        }
+      } else if (resolvedCustomerId && diffAmount !== 0 && !resolvedCustomerId.startsWith('guest_')) {
+        batch.update(doc(db, 'customers', resolvedCustomerId), {
           debt: increment(-diffAmount),
+          totalDebt: increment(-diffAmount),
+          totalPaymentsAmount: increment(diffAmount),
+          updatedAt: action.fixedTimestamp,
         });
-        // 📊 Ghi vào debts collection (single source of truth)
-        const debtRef = doc(collection(db, 'debts'));
+        const debtRef = doc(db, 'debts', getStableActionDocId(actionScope, action, 'debt_entry'));
         batch.set(debtRef, {
-          customerId: paymentData.customerId,
-          customerName: paymentData.customerName,
-          type: 'payment',
-          amount: diffAmount,
+          customerId: resolvedCustomerId,
+          customerName: finalPaymentData.customerName,
+          type: diffAmount > 0 ? 'payment' : 'payment_reversal',
+          amount: Math.abs(diffAmount),
           paymentId: newPaymentId || '',
-          method: paymentData.paymentMethod || 'Chuyển khoản',
-          note: paymentData.note || 'Ghi nhận thu nợ',
+          method: finalPaymentData.paymentMethod || 'Chuyển khoản',
+          note:
+            diffAmount > 0
+              ? finalPaymentData.note || 'Ghi nhận thu nợ'
+              : `Điều chỉnh giảm phiếu thu: ${finalPaymentData.note || ''}`.trim(),
           ownerId: ownerId || '',
           createdBy: auth.currentUser?.uid || '',
-          createdAt: serverTimestamp(),
+          createdAt: action.fixedTimestamp,
         });
       }
 
       await batch.commit();
+      clearPendingAction(actionScope);
 
       // Gửi thông báo Telegram & n8n
       notifyDebtPaymentEvent(ownerId, {
@@ -253,8 +325,15 @@ export function useDebtPayments({
         paymentMethod: 'Tiền mặt',
         proofImage: '',
       });
-    } catch (error) {
-      showToast('Lỗi khi lưu phiếu thu', 'error');
+    } catch (error: any) {
+      const classified = classifyBatchError(error);
+      if (classified.shouldClearPending) {
+        clearPendingAction(actionScope);
+      }
+      showToast(
+        classified.message,
+        classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning',
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -277,21 +356,29 @@ export function useDebtPayments({
             customerExists &&
             !String(targetCustomerId).startsWith('guest_')
           ) {
-            const batch = writeBatch(db);
+            const delScope = `payment_delete:${id}`;
+            const delAction = beginOrReuseAction(delScope, { id });
+            const batch = writeBatch(db, { idempotencyKey: delAction.actionId, pendingScope: delScope });
             batch.delete(doc(db, 'payments', id));
-            batch.update(doc(db, 'customers', targetCustomerId), {
-              debt: increment(paymentToDelete.amount || 0),
-            });
-            const auditRef = doc(collection(db, 'audit_logs'));
+            const auditRef = doc(db, 'audit_logs', getStableActionDocId(delScope, delAction, 'audit'));
             batch.set(auditRef, {
               action: 'Xóa phiếu thu',
               user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
               userId: auth.currentUser?.uid || '',
               ownerId: ownerId,
               details: `Đã xóa phiếu thu ${(paymentToDelete.amount || 0).toLocaleString('vi-VN')} đ của ${paymentToDelete.customerName || 'Khách hàng'}`,
-              createdAt: serverTimestamp(),
+              createdAt: delAction.fixedTimestamp,
             });
-            await batch.commit();
+            try {
+              await batch.commit();
+              clearPendingAction(delScope);
+            } catch (delErr: any) {
+              const classified = classifyBatchError(delErr);
+              if (classified.shouldClearPending) {
+                clearPendingAction(delScope);
+              }
+              throw delErr;
+            }
           } else {
             await deleteDoc(doc(db, 'payments', id));
             if (paymentToDelete) {

@@ -8,6 +8,8 @@ import { productService, type WithId } from '../services/dataAccess';
 
 import { offlineImageCache } from '../services/offlineImageCache';
 import { isNativeApp } from '../utils/platform';
+import { getSQLiteSessionGeneration } from '../services/sqliteSession';
+import { useSQLiteSessionGeneration } from './useSQLiteSessionGeneration';
 
 interface UseProductsOptions {
   ownerId: string;
@@ -32,8 +34,11 @@ export function useProducts({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+  const sessionGeneration = useSQLiteSessionGeneration();
+  const paginatedSessionGeneration = isPaginated ? sessionGeneration : 0;
 
   useEffect(() => {
+    let active = true;
     if (!ownerId || !enabled) {
       setProducts([]);
       setLoading(false);
@@ -43,9 +48,13 @@ export function useProducts({
     setLoading(true);
 
     if (isPaginated) {
+      const requestGeneration = paginatedSessionGeneration;
+      const isCurrent = () =>
+        active && getSQLiteSessionGeneration() === requestGeneration;
       const fetchData = async () => {
         try {
           const res = await productService.getProductsPaginated(ownerId, page, pageSize, searchKeyword);
+          if (!isCurrent()) return;
           setProducts(res.items);
           setTotalItems(res.totalItems);
           setTotalPages(res.totalPages);
@@ -56,6 +65,7 @@ export function useProducts({
             offlineImageCache.precacheProducts(res.items);
           }
         } catch (err) {
+          if (!isCurrent()) return;
           console.error('useProducts error:', err);
           setError(err as Error);
           setLoading(false);
@@ -73,6 +83,7 @@ export function useProducts({
       window.addEventListener('collection_changed', handleGlobalChange);
 
       return () => {
+        active = false;
         window.removeEventListener('collection_changed', handleGlobalChange);
       };
     } else {
@@ -93,9 +104,21 @@ export function useProducts({
           setLoading(false);
         }
       );
-      return unsubscribe;
+      return () => {
+        active = false;
+        unsubscribe();
+      };
     }
-  }, [ownerId, enabled, isPaginated, page, pageSize, searchKeyword, refreshToken]);
+  }, [
+    ownerId,
+    enabled,
+    isPaginated,
+    page,
+    pageSize,
+    searchKeyword,
+    refreshToken,
+    paginatedSessionGeneration,
+  ]);
 
   return {
     products,

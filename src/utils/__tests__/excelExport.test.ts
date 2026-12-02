@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as XLSX from 'xlsx';
 
 vi.mock('../platform', () => ({
   isNativeApp: vi.fn(),
@@ -9,7 +10,7 @@ vi.mock('../../services/apiClient', () => ({
 }));
 
 vi.mock('../dateUtils', () => ({
-  formatDateVN: (d: any) => '26/10/2026',
+  formatDateVN: (d: any) => (d ? '26/10/2026' : ''),
 }));
 
 vi.mock('../../services/firebase', () => ({
@@ -20,33 +21,83 @@ vi.mock('../../services/firebase', () => ({
   where: vi.fn(),
   doc: vi.fn(),
   getDoc: vi.fn().mockResolvedValue({ exists: () => false }),
-  setDoc: vi.fn(),
-  addDoc: vi.fn(),
+  setDoc: vi.fn().mockResolvedValue(undefined),
+  addDoc: vi.fn().mockResolvedValue({ id: 'log_1' }),
   serverTimestamp: vi.fn(),
 }));
 
 import { isNativeApp } from '../platform';
 import { getCollection } from '../../services/apiClient';
-import { exportLocalDataToExcel } from '../excelExport';
+import {
+  exportLocalDataToExcel,
+  formatCustomerRowsForExcel,
+  formatProductRowsForExcel,
+  formatCustomerDebtSummaryRowsForExcel,
+  formatPhoneForExcel,
+} from '../excelExport';
 
-describe('Excel Data Export Suite (WEB-04)', () => {
+function readSheetRows(workbook: XLSX.WorkBook, sheetName: string): Record<string, any>[] {
+  const ws = workbook.Sheets[sheetName];
+  expect(ws).toBeDefined();
+  return XLSX.utils.sheet_to_json(ws, { defval: '' });
+}
+
+function readSheetHeaders(workbook: XLSX.WorkBook, sheetName: string): string[] {
+  const ws = workbook.Sheets[sheetName];
+  expect(ws).toBeDefined();
+  const aoa = XLSX.utils.sheet_to_json<string[]>(ws, { header: 1 });
+  return aoa[0] || [];
+}
+
+describe('Excel Data Export Suite (Full Key Integrity)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(isNativeApp).mockReturnValue(false);
   });
 
-  it('should correctly format and export all business collections on Web', async () => {
-    vi.mocked(isNativeApp).mockReturnValue(false);
+  it('should preserve full mixed-case IDs (>8 chars), match keys, and format every business sheet accurately', async () => {
+    const custId1 = 'cust_Alpha123456789';
+    const custIdDup1 = 'cust_DupOne987654321';
+    const custIdDup2 = 'cust_DupTwo987654321';
+    const prodId1 = 'prod_Keo3XBond_FullId';
+    const prodSourceId = 'prod_SourceWarehouse_001';
+    const prodNoSkuId = 'prod_NoSku_FullId123';
+    const orderId1 = 'order_FullId_20261026_abc';
+    const paymentId1 = 'pay_FullId_MatchedByName';
+    const paymentId2 = 'pay_FullId_DupName';
+    const paymentId3 = 'pay_FullId_GuestMatched';
+    const paymentId4 = 'pay_FullId_GuestUnknown';
+    const supplierId1 = 'sup_NhaCungCap_FullId_99';
+    const poId1 = 'po_DonNhapHang_FullId_88';
 
     vi.mocked(getCollection).mockImplementation(async (colName: string) => {
       if (colName === 'customers') {
         return [
           {
-            id: 'cust_1',
-            name: 'Nguyễn Văn A',
-            businessName: 'Cửa hàng Nhôm Kính',
-            phone: 901234567, // numeric phone
+            id: custId1,
+            name: 'A',
+            businessName: 'Cửa hàng Nhôm Kính A',
+            phone: 901234567,
+            lat: 10.7769,
+            lng: 106.7009,
             debt: 5000000,
             creditLimit: 10000000,
+            ownerId: 'owner_1',
+          },
+          {
+            id: custIdDup1,
+            name: 'Trần Văn Trùng',
+            businessName: 'Cơ sở 1',
+            phone: '0911111111',
+            debt: 0,
+            ownerId: 'owner_1',
+          },
+          {
+            id: custIdDup2,
+            name: 'Trần Văn Trùng',
+            businessName: 'Cơ sở 2',
+            phone: '0922222222',
+            debt: 0,
             ownerId: 'owner_1',
           },
         ];
@@ -54,12 +105,23 @@ describe('Excel Data Export Suite (WEB-04)', () => {
       if (colName === 'products') {
         return [
           {
-            id: 'prod_1',
+            id: prodId1,
             name: 'Keo 3X Bond',
             sku: 'KEO3X',
             priceSell: 150000,
             priceImport: 100000,
             stock: 50,
+            linkedProductId: prodSourceId,
+            excludeProfit: false,
+            applyOverheadCost: true,
+            ownerId: 'owner_1',
+          },
+          {
+            id: prodNoSkuId,
+            name: 'Phụ kiện không SKU',
+            priceSell: 50000,
+            priceImport: 30000,
+            stock: 10,
             ownerId: 'owner_1',
           },
         ];
@@ -67,14 +129,22 @@ describe('Excel Data Export Suite (WEB-04)', () => {
       if (colName === 'orders') {
         return [
           {
-            id: 'ord_1',
+            id: orderId1,
             order_code: 'DH001',
-            customerName: 'Nguyễn Văn A',
+            customerId: custId1,
+            customerName: 'A',
+            customerBusinessName: 'A', // bug in useOrderForm: copied customerName
+            subTotal: 300000,
             totalAmount: 300000,
             paidAmount: 100000,
             debtAmount: 200000,
+            status: 'Đơn chốt',
+            deliveryStatus: 'Đang giao',
+            orderDate: '2026-10-26',
+            createdBy: 'uid_creator_1',
+            createdByDisplayName: 'Admin',
             items: [
-              { id: 'prod_1', name: 'Keo 3X Bond', qty: 2, price: 150000, buyPrice: 100000 }
+              { productId: prodId1, name: 'Keo 3X Bond', qty: 2, price: 150000, buyPrice: 100000 },
             ],
             ownerId: 'owner_1',
           },
@@ -83,25 +153,312 @@ describe('Excel Data Export Suite (WEB-04)', () => {
       if (colName === 'debts') {
         return [
           {
-            id: 'debt_1',
-            customerId: 'cust_1',
-            customerName: 'Nguyễn Văn A',
+            id: 'debt_doc_unmatched_1',
+            customerId: '',
+            customerName: 'Khách lạ không ID',
             type: 'debt_increase',
             amount: 200000,
-            orderId: 'ord_1',
+            orderId: `#${orderId1}`,
+            createdAt: { seconds: 1792972800 },
             ownerId: 'owner_1',
           },
         ];
       }
+      if (colName === 'payments') {
+        return [
+          {
+            id: paymentId1,
+            customerId: '',
+            customerName: 'A',
+            amount: 100000,
+            paymentMethod: 'Chuyển khoản',
+            date: '2026-10-26',
+            proofImage: 'data:image/png;base64,iVBORw0KGgoAAAANS',
+            ownerId: 'owner_1',
+          },
+          {
+            id: paymentId2,
+            customerId: '',
+            customerName: 'Trần Văn Trùng',
+            amount: 50000,
+            method: 'cash',
+            date: '2026-10-26',
+            proofImage: 'https://dunvex.com/uploads/proof1.jpg',
+            ownerId: 'owner_1',
+          },
+          {
+            id: paymentId3,
+            customerId: 'guest_A',
+            customerName: 'A',
+            amount: 75000,
+            method: 'transfer',
+            date: '2026-10-26',
+            ownerId: 'owner_1',
+          },
+          {
+            id: paymentId4,
+            customerId: 'guest_KhachLa',
+            customerName: 'Khách Lạ',
+            amount: 25000,
+            date: '2026-10-26',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'suppliers') {
+        return [
+          {
+            id: supplierId1,
+            name: 'NCC Sắt Thép Miền Nam',
+            phone: 988777666,
+            address: '123 QL1A',
+            category: 'Sắt Thép',
+            taxCode: '0301234567',
+            bankName: 'VCB',
+            bankAccount: '0071000123456',
+            bankHolder: 'CONG TY SAT THEP',
+            totalDebt: 1500000,
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'supplier_debts') {
+        return [
+          {
+            id: 'sd_doc_1',
+            type: 'payment',
+            amount: 500000,
+            supplierId: supplierId1,
+            supplierName: 'NCC Sắt Thép Miền Nam',
+            orderId: poId1,
+            note: 'Trả tiền nhập hàng',
+            createdAt: '2026-10-26',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'purchase_orders') {
+        return [
+          {
+            id: poId1,
+            supplierId: supplierId1,
+            supplierName: 'NCC Sắt Thép Miền Nam',
+            orderDate: '2026-10-26',
+            subTotal: 2000000,
+            shippingFee: 100000,
+            totalAmount: 2100000,
+            paidAmount: 500000,
+            debtAmount: 1600000,
+            status: 'Hoàn tất',
+            items: [
+              { productId: prodId1, name: 'Keo 3X Bond', qty: 20, priceImport: 100000 },
+            ],
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'inventory_logs') {
+        return [
+          {
+            id: 'inv_log_init_1',
+            type: 'init',
+            user: 'Nguyễn Kho',
+            productId: prodId1,
+            productName: 'Keo 3X Bond',
+            change: 50,
+            previousStock: 0,
+            newStock: 50,
+            createdAt: '2026-10-26',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'attendance_logs') {
+        return [
+          {
+            id: 'att_log_1',
+            userId: 'uid_nv_1',
+            userName: 'Nhân Viên A',
+            userEmail: 'nva@test.com',
+            date: '2026-10-26',
+            checkInTimeStr: '08:02:15 26/10/2026',
+            type: 'office',
+            status: 'on-time',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      // checkins intentionally empty to verify empty sheet still has headers
       return [];
     });
 
     const result = await exportLocalDataToExcel({
       ownerId: 'owner_1',
+      isEmployee: true,
+      role: 'staff', // must still export all admin sheets
     });
 
     expect(result.totalRows).toBeGreaterThan(0);
     expect(result.fileName).toContain('.xlsx');
+
+    const wb = result.workbook as XLSX.WorkBook;
+
+    // 1. Customers sheet: full ID, phone 9 digits -> leading 0, lat/lng
+    const customers = readSheetRows(wb, 'Khách hàng');
+    expect(customers).toHaveLength(3);
+    expect(customers[0]['ID khách hàng']).toBe(custId1);
+    expect(customers[0]['Số điện thoại']).toBe('0901234567');
+    expect(customers[0]['Vĩ độ']).toBe(10.7769);
+    expect(customers[0]['Kinh độ']).toBe(106.7009);
+
+    // 2. Products sheet: no SKU -> Mã SKU empty, ID sản phẩm full, linkedProductId present
+    const products = readSheetRows(wb, 'Sản phẩm');
+    expect(products).toHaveLength(2);
+    expect(products[0]['ID sản phẩm']).toBe(prodId1);
+    expect(products[0]['Mã SKU']).toBe('KEO3X');
+    expect(products[0]['ID sản phẩm kho nguồn']).toBe(prodSourceId);
+    expect(products[0]['Áp hệ số chi phí']).toBe(true);
+    expect(products[1]['ID sản phẩm']).toBe(prodNoSkuId);
+    expect(products[1]['Mã SKU']).toBe('');
+
+    // 3. Orders & Chi tiết đơn hàng
+    const orders = readSheetRows(wb, 'Đơn hàng');
+    expect(orders).toHaveLength(1);
+    expect(orders[0]['ID đơn hàng']).toBe(orderId1);
+    expect(orders[0]['ID khách hàng']).toBe(custId1);
+    expect(orders[0]['Trạng thái khớp khách']).toBe('Đã khớp');
+    expect(orders[0]['Tên cơ sở']).toBe('Cửa hàng Nhôm Kính A'); // resolved from customer, not copied 'A'
+    expect(orders[0]['Trạng thái đơn']).toBe('Đơn chốt');
+
+    const orderItems = readSheetRows(wb, 'Chi tiết đơn hàng');
+    expect(orderItems).toHaveLength(1);
+    expect(orderItems[0]['ID đơn hàng']).toBe(orderId1);
+    expect(orderItems[0]['ID sản phẩm']).toBe(prodId1);
+    expect(orderItems[0]['ID khách hàng']).toBe(custId1);
+
+    // 4. Debts: missing customerId must NOT fallback to debt document id; orderId stripped '#' without slicing
+    const debts = readSheetRows(wb, 'Công nợ');
+    expect(debts).toHaveLength(1);
+    expect(debts[0]['ID dòng']).toBe('debt_doc_unmatched_1');
+    expect(debts[0]['ID khách hàng']).toBe('');
+    expect(debts[0]['Trạng thái khớp khách']).toBe('Không tìm thấy');
+    expect(debts[0]['ID đơn hàng']).toBe(orderId1);
+
+    // 5. Payments: all 4 scenarios + paymentMethod + proofImage sanitization
+    const payments = readSheetRows(wb, 'Lịch sử thu tiền');
+    expect(payments).toHaveLength(4);
+    expect(payments[0]['ID phiếu thu']).toBe(paymentId1);
+    expect(payments[0]['ID khách hàng']).toBe(custId1);
+    expect(payments[0]['Trạng thái khớp khách']).toBe('Đã khớp');
+    expect(payments[0]['Hình thức']).toBe('Chuyển khoản');
+    expect(payments[0]['Ảnh chứng từ']).toBe(''); // base64 stripped
+
+    expect(payments[1]['ID phiếu thu']).toBe(paymentId2);
+    expect(payments[1]['ID khách hàng']).toBe('');
+    expect(payments[1]['Trạng thái khớp khách']).toBe('Trùng tên');
+    expect(payments[1]['Hình thức']).toBe('Tiền mặt');
+    expect(payments[1]['Ảnh chứng từ']).toBe('https://dunvex.com/uploads/proof1.jpg');
+
+    expect(payments[2]['ID phiếu thu']).toBe(paymentId3);
+    expect(payments[2]['ID khách hàng']).toBe(custId1);
+    expect(payments[2]['Trạng thái khớp khách']).toBe('Đã khớp');
+
+    expect(payments[3]['ID phiếu thu']).toBe(paymentId4);
+    expect(payments[3]['ID khách hàng']).toBe('');
+    expect(payments[3]['Trạng thái khớp khách']).toBe('Khách vãng lai');
+
+    // 6. Suppliers & Supplier Debts (ledger, not 0-sum summary)
+    const suppliers = readSheetRows(wb, 'Nhà cung cấp');
+    expect(suppliers).toHaveLength(1);
+    expect(suppliers[0]['ID nhà cung cấp']).toBe(supplierId1);
+    expect(suppliers[0]['Số điện thoại']).toBe('0988777666');
+    expect(suppliers[0]['Dư nợ hiện tại']).toBe(1500000);
+
+    const supplierDebts = readSheetRows(wb, 'Công nợ NCC');
+    expect(supplierDebts).toHaveLength(1);
+    expect(supplierDebts[0]['ID nhà cung cấp']).toBe(supplierId1);
+    expect(supplierDebts[0]['ID đơn nhập']).toBe(poId1);
+    expect(supplierDebts[0]['Số tiền']).toBe(500000);
+
+    // 7. Purchase Orders & Purchase Order Items
+    const pos = readSheetRows(wb, 'Đơn nhập');
+    expect(pos).toHaveLength(1);
+    expect(pos[0]['ID đơn nhập']).toBe(poId1);
+    expect(pos[0]['ID nhà cung cấp']).toBe(supplierId1);
+    expect(pos[0]['Đã trả']).toBe(500000);
+
+    const poItems = readSheetRows(wb, 'Chi tiết đơn nhập');
+    expect(poItems).toHaveLength(1);
+    expect(poItems[0]['ID đơn nhập']).toBe(poId1);
+    expect(poItems[0]['ID sản phẩm']).toBe(prodId1);
+
+    // 8. Inventory Logs: type init, user field, change qty, full productId
+    const invLogs = readSheetRows(wb, 'Tồn kho');
+    expect(invLogs).toHaveLength(1);
+    expect(invLogs[0]['ID dòng']).toBe('inv_log_init_1');
+    expect(invLogs[0]['ID sản phẩm']).toBe(prodId1);
+    expect(invLogs[0]['Loại']).toContain('Khởi tạo tồn');
+    expect(invLogs[0]['Người thực hiện']).toBe('Nguyễn Kho');
+    expect(invLogs[0]['Số lượng']).toBe(50);
+
+    // 9. Attendance Logs: checkInTimeStr -> Giờ vào non-empty
+    const attLogs = readSheetRows(wb, 'Chấm công');
+    expect(attLogs).toHaveLength(1);
+    expect(attLogs[0]['ID dòng']).toBe('att_log_1');
+    expect(attLogs[0]['Giờ vào']).toBe('08:02:15 26/10/2026');
+
+    // 10. Empty collection (checkins) still has sheet and header row
+    const checkinHeaders = readSheetHeaders(wb, 'Check-in');
+    expect(checkinHeaders).toContain('ID dòng');
+    expect(checkinHeaders).toContain('ID khách hàng');
+    expect(readSheetRows(wb, 'Check-in')).toHaveLength(0);
+
+    // 11. Đối soát sheet has all 13 collections with accurate counts
+    const reconciliation = readSheetRows(wb, 'Đối soát');
+    expect(reconciliation).toHaveLength(13);
+    const byCol = Object.fromEntries(reconciliation.map((r) => [r['Collection'], r]));
+    expect(byCol['customers']['Số dòng xuất']).toBe(3);
+    expect(byCol['products']['Số dòng xuất']).toBe(2);
+    expect(byCol['orders']['Số dòng xuất']).toBe(1);
+    expect(byCol['order items']['Số dòng xuất']).toBe(1);
+    expect(byCol['debts']['Số dòng xuất']).toBe(1);
+    expect(byCol['debts']['Số dòng chưa khớp khóa']).toBe(1);
+    expect(byCol['payments']['Số dòng xuất']).toBe(4);
+    expect(byCol['payments']['Số dòng chưa khớp khóa']).toBe(2);
+    expect(byCol['suppliers']['Số dòng xuất']).toBe(1);
+    expect(byCol['supplier_debts']['Số dòng xuất']).toBe(1);
+    expect(byCol['purchase_orders']['Số dòng xuất']).toBe(1);
+    expect(byCol['purchase order items']['Số dòng xuất']).toBe(1);
+    expect(byCol['inventory_logs']['Số dòng xuất']).toBe(1);
+    expect(byCol['checkins']['Số dòng xuất']).toBe(0);
+    expect(byCol['attendance_logs']['Số dòng xuất']).toBe(1);
+  });
+
+  it('should use identical full-ID columns in view export formatters and format 9-digit numeric phones', () => {
+    expect(formatPhoneForExcel(901234567)).toBe('0901234567');
+    expect(formatPhoneForExcel('0901234567')).toBe('0901234567');
+
+    const custRows = formatCustomerRowsForExcel([
+      { id: 'cust_ViewFullId_123456', name: 'Khách A', phone: 901234567, lat: 10.5, lng: 106.5 },
+    ]);
+    expect(custRows[0]['ID khách hàng']).toBe('cust_ViewFullId_123456');
+    expect(custRows[0]['Số điện thoại']).toBe('0901234567');
+    expect(custRows[0]['Vĩ độ']).toBe(10.5);
+    expect(custRows[0]['Kinh độ']).toBe(106.5);
+
+    const prodRows = formatProductRowsForExcel([
+      { id: 'prod_ViewFullId_123456', name: 'SP A', linkedProductId: 'prod_Src_999', excludeProfit: true },
+    ]);
+    expect(prodRows[0]['ID sản phẩm']).toBe('prod_ViewFullId_123456');
+    expect(prodRows[0]['Mã SKU']).toBe('');
+    expect(prodRows[0]['ID sản phẩm kho nguồn']).toBe('prod_Src_999');
+    expect(prodRows[0]['Không tính lợi nhuận']).toBe(true);
+
+    const debtSummaryRows = formatCustomerDebtSummaryRowsForExcel([
+      { id: 'cust_DebtSummary_FullId', name: 'Khách B', phone: 912345678, currentDebt: 500000 },
+    ]);
+    expect(debtSummaryRows[0]['ID khách hàng']).toBe('cust_DebtSummary_FullId');
+    expect(debtSummaryRows[0]['Số điện thoại']).toBe('0912345678');
   });
 
   it('should throw an informative error when all collections fail to fetch on Web', async () => {
@@ -111,5 +468,257 @@ describe('Excel Data Export Suite (WEB-04)', () => {
     await expect(exportLocalDataToExcel({ ownerId: 'owner_1' }))
       .rejects
       .toThrow('Không thể tải dữ liệu từ máy chủ để xuất Excel');
+  });
+
+  it('should preserve full ID khách hàng on Đơn hàng sheet when reading back serialized xlsx with date range filter', async () => {
+    const oldCustId = 'cust_OldCustomer_20250110_FullId';
+    const uniquePhoneCustId = 'cust_UniquePhone_9988776655';
+    const dupCust1Id = 'cust_DupOrder_111111111';
+    const dupCust2Id = 'cust_DupOrder_222222222';
+
+    vi.mocked(isNativeApp).mockReturnValue(false);
+    vi.mocked(getCollection).mockImplementation(async (colName: string) => {
+      if (colName === 'customers') {
+        return [
+          {
+            id: oldCustId,
+            name: 'Khách Lâu Năm',
+            businessName: 'Cửa hàng Lâu Năm',
+            phone: '0909111222',
+            createdAt: '2025-01-10T08:00:00.000Z', // trước startDate
+            ownerId: 'owner_1',
+          },
+          {
+            id: uniquePhoneCustId,
+            name: 'Khách Đối Chiếu SĐT',
+            phone: '0988123456',
+            createdAt: '2025-03-01T08:00:00.000Z', // trước startDate
+            ownerId: 'owner_1',
+          },
+          {
+            id: dupCust1Id,
+            name: 'Nguyễn Văn Trùng',
+            phone: '0911000111',
+            createdAt: '2025-02-01T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: dupCust2Id,
+            name: 'Nguyễn Văn Trùng',
+            phone: '0911000222',
+            createdAt: '2025-02-02T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'orders') {
+        return [
+          {
+            id: 'ord_valid_old_cust_01',
+            order_code: 'DH101',
+            customerId: oldCustId,
+            customerName: 'Khách Lâu Năm',
+            orderDate: '2026-11-15',
+            totalAmount: 500000,
+            items: [],
+            ownerId: 'owner_1',
+          },
+          {
+            id: 'ord_guest_unique_phone_02',
+            order_code: 'DH102',
+            customerId: 'guest_KhachMoi',
+            customerName: 'Tên Khác',
+            customerPhone: '0988123456',
+            orderDate: '2026-11-16',
+            totalAmount: 200000,
+            items: [],
+            ownerId: 'owner_1',
+          },
+          {
+            id: 'ord_dup_name_03',
+            order_code: 'DH103',
+            customerId: '',
+            customerName: 'Nguyễn Văn Trùng',
+            orderDate: '2026-11-17',
+            totalAmount: 150000,
+            items: [],
+            ownerId: 'owner_1',
+          },
+          {
+            id: 'ord_guest_walkin_04',
+            order_code: 'DH104',
+            customerId: 'guest_KhachVangLai',
+            customerName: 'Khách vãng lai',
+            orderDate: '2026-11-18',
+            totalAmount: 100000,
+            items: [],
+            ownerId: 'owner_1',
+          },
+          {
+            id: 'ord_unknown_05',
+            order_code: 'DH105',
+            customerId: '',
+            customerName: 'Khách Không Tồn Tại',
+            orderDate: '2026-11-19',
+            totalAmount: 50000,
+            items: [],
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await exportLocalDataToExcel({
+      ownerId: 'owner_1',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
+    });
+
+    // Ghi ra buffer .xlsx thực tế rồi đọc ngược lại để xác nhận file xuất
+    const xlsxBuffer = XLSX.write(result.workbook, { bookType: 'xlsx', type: 'buffer' });
+    const parsedWb = XLSX.read(xlsxBuffer, { type: 'buffer' });
+
+    const headers = readSheetHeaders(parsedWb, 'Đơn hàng');
+    expect(headers).toContain('ID khách hàng');
+    expect(headers).toContain('Trạng thái khớp khách');
+
+    const orders = readSheetRows(parsedWb, 'Đơn hàng');
+    expect(orders).toHaveLength(5);
+
+    expect(orders[0]['Mã đơn']).toBe('DH101');
+    expect(orders[0]['ID khách hàng']).toBe(oldCustId);
+    expect(orders[0]['Trạng thái khớp khách']).toBe('Đã khớp');
+
+    expect(orders[1]['Mã đơn']).toBe('DH102');
+    expect(orders[1]['ID khách hàng']).toBe(uniquePhoneCustId);
+    expect(orders[1]['Trạng thái khớp khách']).toBe('Đã khớp');
+
+    expect(orders[2]['Mã đơn']).toBe('DH103');
+    expect(orders[2]['ID khách hàng']).toBe('');
+    expect(orders[2]['Trạng thái khớp khách']).toBe('Trùng tên');
+
+    expect(orders[3]['Mã đơn']).toBe('DH104');
+    expect(orders[3]['ID khách hàng']).toBe('');
+    expect(orders[3]['Trạng thái khớp khách']).toBe('Khách vãng lai');
+
+    expect(orders[4]['Mã đơn']).toBe('DH105');
+    expect(orders[4]['ID khách hàng']).toBe('');
+    expect(orders[4]['Trạng thái khớp khách']).toBe('Không tìm thấy');
+  });
+
+  it('should still include ID khách hàng header in Đơn hàng sheet when there are zero orders', async () => {
+    vi.mocked(isNativeApp).mockReturnValue(false);
+    vi.mocked(getCollection).mockResolvedValue([]);
+
+    const result = await exportLocalDataToExcel({
+      ownerId: 'owner_1',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
+    });
+
+    const xlsxBuffer = XLSX.write(result.workbook, { bookType: 'xlsx', type: 'buffer' });
+    const parsedWb = XLSX.read(xlsxBuffer, { type: 'buffer' });
+
+    const headers = readSheetHeaders(parsedWb, 'Đơn hàng');
+    expect(headers).toContain('ID khách hàng');
+    expect(readSheetRows(parsedWb, 'Đơn hàng')).toHaveLength(0);
+  });
+
+  it('should include referenced customers and products in the same workbook even when created before startDate, while keeping date filter for orders', async () => {
+    const oldCustId = 'cust_BeforeRange_FullId_001';
+    const oldProdId = 'prod_BeforeRange_FullId_002';
+
+    vi.mocked(isNativeApp).mockReturnValue(false);
+    vi.mocked(getCollection).mockImplementation(async (colName: string) => {
+      if (colName === 'customers') {
+        return [
+          {
+            id: oldCustId,
+            name: 'Khách Cũ Ngoài Khoảng Ngày',
+            phone: '0905123456',
+            createdAt: '2024-06-01T00:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'products') {
+        return [
+          {
+            id: oldProdId,
+            name: 'Sản Phẩm Cũ Ngoài Khoảng Ngày',
+            sku: 'SP_CU_01',
+            priceSell: 120000,
+            priceImport: 80000,
+            createdAt: '2024-06-01T00:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'orders') {
+        return [
+          {
+            id: 'ord_in_range_1',
+            order_code: 'DH_IN_01',
+            customerId: oldCustId,
+            customerName: 'Khách Cũ Ngoài Khoảng Ngày',
+            orderDate: '2026-11-15',
+            totalAmount: 240000,
+            items: [
+              { productId: oldProdId, name: 'Sản Phẩm Cũ Ngoài Khoảng Ngày', qty: 2, price: 120000 },
+            ],
+            ownerId: 'owner_1',
+          },
+          {
+            id: 'ord_out_of_range_2',
+            order_code: 'DH_OUT_02',
+            customerId: oldCustId,
+            customerName: 'Khách Cũ Ngoài Khoảng Ngày',
+            orderDate: '2026-10-01', // ngoài startDate
+            totalAmount: 120000,
+            items: [
+              { productId: oldProdId, name: 'Sản Phẩm Cũ Ngoài Khoảng Ngày', qty: 1, price: 120000 },
+            ],
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await exportLocalDataToExcel({
+      ownerId: 'owner_1',
+      startDate: '2026-11-01',
+      endDate: '2026-11-30',
+    });
+
+    const xlsxBuffer = XLSX.write(result.workbook, { bookType: 'xlsx', type: 'buffer' });
+    const parsedWb = XLSX.read(xlsxBuffer, { type: 'buffer' });
+
+    const customerRows = readSheetRows(parsedWb, 'Khách hàng');
+    const productRows = readSheetRows(parsedWb, 'Sản phẩm');
+    const orderRows = readSheetRows(parsedWb, 'Đơn hàng');
+    const orderDetailRows = readSheetRows(parsedWb, 'Chi tiết đơn hàng');
+
+    // Giao dịch vẫn lọc theo khoảng ngày
+    expect(orderRows).toHaveLength(1);
+    expect(orderRows[0]['Mã đơn']).toBe('DH_IN_01');
+    expect(orderRows[0]['ID khách hàng']).toBe(oldCustId);
+
+    // Danh mục khách hàng & sản phẩm trong cùng workbook phải có bản ghi khớp với khóa tham chiếu
+    const customerIdsInSheet = new Set(customerRows.map((r) => r['ID khách hàng']).filter(Boolean));
+    const productIdsInSheet = new Set(productRows.map((r) => r['ID sản phẩm']).filter(Boolean));
+
+    expect(customerIdsInSheet.has(oldCustId)).toBe(true);
+    expect(productIdsInSheet.has(oldProdId)).toBe(true);
+
+    for (const row of orderRows) {
+      if (row['ID khách hàng']) {
+        expect(customerIdsInSheet.has(row['ID khách hàng'])).toBe(true);
+      }
+    }
+    expect(orderDetailRows).toHaveLength(1);
+    expect(orderDetailRows[0]['ID sản phẩm']).toBe(oldProdId);
+    expect(productIdsInSheet.has(orderDetailRows[0]['ID sản phẩm'])).toBe(true);
   });
 });

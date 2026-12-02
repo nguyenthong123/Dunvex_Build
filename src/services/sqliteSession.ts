@@ -18,8 +18,21 @@ const SESSION_EXPIRES_KEY = 'dunvex_session_expires_at';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 const listeners = new Set<(user: SQLiteSessionUser | null) => void>();
+let sessionGeneration = 0;
+
+export function getSQLiteSessionGeneration(): number {
+  return sessionGeneration;
+}
+
+export function isCurrentSQLiteSession(generation: number, token?: string, uid?: string): boolean {
+  if (generation !== sessionGeneration) return false;
+  if (token !== undefined && token !== getSessionToken()) return false;
+  if (uid !== undefined && getCurrentSessionUser()?.uid !== uid) return false;
+  return true;
+}
 
 function readUser(): SQLiteSessionUser | null {
+  if (typeof localStorage === 'undefined') return null;
   const token = getSessionToken();
   const rawUser = localStorage.getItem(SESSION_USER_KEY);
   if (!token && !rawUser) return null;
@@ -51,13 +64,17 @@ export function getCurrentSessionUser(): SQLiteSessionUser | null {
 }
 
 export function getSessionToken(): string {
+  if (typeof localStorage === 'undefined') return '';
   return localStorage.getItem(SESSION_TOKEN_KEY) || '';
 }
 
 function notifySessionChange() {
+  sessionGeneration++;
   const user = readUser();
   listeners.forEach((listener) => listener(user));
-  window.dispatchEvent(new CustomEvent(user ? 'dunvex_login' : 'dunvex_logout', { detail: user }));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(user ? 'dunvex_login' : 'dunvex_logout', { detail: user }));
+  }
 }
 
 export function setSQLiteSession(user: SQLiteSessionUser, token: string, expiresAt?: string | number) {

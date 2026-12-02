@@ -134,15 +134,31 @@ describe('Windows local database persistence', () => {
     mocks.sqliteBatch.mockRejectedValueOnce(new Error('SQLite update failed'));
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    await expect(localDb.markAsSynced('customers', ['customer-1'], 'owner-test'))
+    await expect(localDb.markAsSynced('customers', ['customer-1'], 'owner-test', {
+      'customer-1': 'captured-local-version',
+    }))
       .rejects.toThrow('Không thể cập nhật trạng thái đồng bộ trong SQLite trên Windows.');
 
     expect(mocks.openDB).not.toHaveBeenCalled();
   });
 
   it('does not duplicate Windows remote sync writes into IndexedDB', async () => {
+    const remoteRecord = {
+      id: 'remote-customer',
+      ownerId: 'owner-test',
+      name: 'Remote customer',
+      sync_status: 1,
+      updated_at: 1234,
+    };
+    mocks.sqliteQuery.mockResolvedValueOnce([{
+      data_json: JSON.stringify(remoteRecord),
+      ownerId: 'owner-test',
+      sync_status: 1,
+      updated_at: 1234,
+      is_deleted: 0,
+    }]);
     await localDb.upsertRemoteChanges({
-      customers: [{ id: 'remote-customer', ownerId: 'owner-test', name: 'Remote customer' }],
+      customers: [{ ...remoteRecord }],
     }, 'owner-test');
 
     expect(mocks.sqliteBatch).toHaveBeenCalledOnce();

@@ -2,11 +2,11 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { auth, db } from '../services/firebase';
 // 🔧 REFACTOR: Chỉ giữ Firestore write ops — read ops đã chuyển qua hooks
-import { addDoc, serverTimestamp, updateDoc, doc, deleteDoc, where, writeBatch, increment, limit, getDocs, collection, query } from '../services/firebase';
+import { addDoc, serverTimestamp, doc, deleteDoc, where, writeBatch, limit, getDocs, collection, query } from '../services/firebase';
 // 🔧 REFACTOR: Dùng hooks mới thay vì onSnapshot trực tiếp
 import { useProducts } from '../hooks/useProducts';
-import { useOrders } from '../hooks/useOrders';
 import { useInventoryLogs } from '../hooks/useInventoryLogs';
+import { useInventoryPeriodReport } from '../hooks/useInventoryPeriodReport';
 import BulkImport from '../components/shared/BulkImport';
 import QRScanner from '../components/shared/QRScanner';
 import InventoryActionButtons from '../components/inventory/InventoryActionButtons';
@@ -19,7 +19,11 @@ import { useOwner } from '../hooks/useOwner';
 import { useToast } from '../components/shared/Toast';
 import { getOptimizedImageUrl } from '../utils/validation';
 import InventoryActionModal from '../components/inventory/InventoryActionModal';
+import InventoryPeriodReportPanel from '../components/inventory/InventoryPeriodReportPanel';
 import { smartSearchMatch, calculateSearchScore } from '../utils/searchUtils';
+import { commitProductCreationWithOpening, commitProductUpdateWithAudit, resolveInventoryStockProduct } from '../services/inventoryMovementService';
+import { classifyBatchError } from '../services/actionIdempotency';
+import { PendingActionRecoveryBanner } from '../components/shared/PendingActionRecoveryBanner';
 
 
 const InventoryPage = () => {
@@ -37,11 +41,11 @@ const InventoryPage = () => {
 		ownerId: owner.ownerId,
 		enabled: !owner.loading && !!owner.ownerId,
 	});
-	const { orders } = useOrders({
-		ownerId: owner.ownerId,
-		enabled: !owner.loading && !!owner.ownerId,
-		maxResults: 50,
-	});
+	const inventoryReport = useInventoryPeriodReport(owner.ownerId, !owner.loading && !!owner.ownerId);
+	const inventoryReportRows = useMemo(
+		() => new Map((inventoryReport.report?.rows || []).map((row) => [row.productId, row])),
+		[inventoryReport.report],
+	);
 
 	// Removed duplicated showScanner and activeTab (merged below)
 
@@ -347,114 +351,33 @@ const InventoryPage = () => {
 
 
 	// Helper to compute stats from logs (now supports SKU grouping)
-	const getProductInventoryStats = (productId: string, sku?: string) => {
-		let targetIds = [productId];
-		if (sku && sku.trim() !== '') {
-			targetIds = products.filter(p => p.sku === sku).map(p => p.id);
-		}
-
-		// Map orders to their status for filtering
-		const orderStatusMap: Record<string, string> = {};
-		orders.forEach(o => {
-			orderStatusMap[o.id] = o.status;
-		});
-
-		const logs = inventoryLogs.filter(l => targetIds.includes(l.productId));
-
-		const totalImport = logs
-			.filter(l => l.type === 'init' || l.type === 'import' || (l.type === 'audit' && l.diffType === 'increase'))
-			.reduce((sum, l) => sum + (Number(l.qty ?? l.change) || 0), 0);
-
-		const totalExport = logs
-			.filter(l => {
-				const isOutType = l.type === 'out' || l.type === 'export' || (l.type === 'audit' && l.diffType === 'decrease');
-				if (!isOutType) return false;
-
-				// If it's an order (type 'out'), verify status
-				if (l.type === 'out' && l.orderId) {
-					const status = orderStatusMap[l.orderId];
-					return status === 'Đơn chốt';
-				}
-
-				return true;
-			})
-			.reduce((sum, l) => sum + (Number(l.qty ?? l.change) || 0), 0);
-
-		return { import: totalImport, export: totalExport };
+	const getProductInventoryStats = (productId: string, _sku?: string) => {
+		const row = inventoryReportRows.get(productId);
+		return { import: row?.imported ?? null, export: row?.exported ?? null };
 	};
 
-	// Group products by SKU for display and aggregate stats
+	// Each stock row remains keyed to its product ID; SKU is descriptive only.
 	const groupedProducts = useMemo(() => {
-		const groups: Record<string, any> = {};
-
-		// Map orders to their status for filtering
-		const orderStatusMap: Record<string, string> = {};
-		orders.forEach(o => {
-			orderStatusMap[o.id] = o.status;
-		});
-
-		// Map products to their individual stats first
-		const productStats: Record<string, { import: number, export: number }> = {};
-		products.forEach(p => {
-			const logs = inventoryLogs.filter(l => l.productId === p.id);
-			const totalImport = logs
-				.filter(l => l.type === 'init' || l.type === 'import' || (l.type === 'audit' && l.diffType === 'increase'))
-				.reduce((sum, l) => sum + (Number(l.qty ?? l.change) || 0), 0);
-
-			const totalExport = logs
-				.filter(l => {
-					const isOutType = l.type === 'out' || l.type === 'export' || (l.type === 'audit' && l.diffType === 'decrease');
-					if (!isOutType) return false;
-
-					// If it's an order (type 'out'), verify status
-					if (l.type === 'out' && l.orderId) {
-						const status = orderStatusMap[l.orderId];
-						// Only count 'Đơn chốt'
-						return status === 'Đơn chốt';
-					}
-
-					return true; // Keep audit/manual decreases + standalone export
-				})
-				.reduce((sum, l) => sum + (Number(l.qty ?? l.change) || 0), 0);
-
-			productStats[p.id] = { import: totalImport, export: totalExport };
-		});
-
-		// Helper for smart SKU grouping (insensitive to cases and special characters)
-		const normalizeSku = (s: string) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').trim();
-
-		products.forEach(p => {
-			const key = p.sku && p.sku.trim() !== '' ? normalizeSku(p.sku) : `ID-${p.id}`;
-			if (!groups[key]) {
-				groups[key] = {
-					...p,
-					stock: Number(p.stock) || 0,
-					skuImport: productStats[p.id].import,
-					skuExport: productStats[p.id].export,
-					memberIds: [p.id],
-					groupKey: key
-				};
-			} else {
-				groups[key].stock += (Number(p.stock) || 0);
-				groups[key].skuImport += productStats[p.id].import;
-				groups[key].skuExport += productStats[p.id].export;
-				groups[key].memberIds.push(p.id);
-				groups[key].isGrouped = true;
-			}
-		});
-
-		// Final pass to calculate AI Health Scores
-		return Object.values(groups).map((g: any) => {
-			const turnoverRate = g.skuExport / (g.skuImport || 1);
+		return products.map((product) => {
+			const stats = getProductInventoryStats(product.id);
+			const turnoverRate = (stats.export || 0) / (stats.import || 1);
 			let aiHealth: 'hot' | 'stable' | 'stale' | 'urgent' = 'stable';
 
-			if (g.stock <= 5 && turnoverRate > 0.2) aiHealth = 'urgent';
+			if (Number(product.stock) <= 5 && turnoverRate > 0.2) aiHealth = 'urgent';
 			else if (turnoverRate > 0.7) aiHealth = 'hot';
-			else if (turnoverRate < 0.1 && g.stock > 100) aiHealth = 'stale';
+			else if (turnoverRate < 0.1 && Number(product.stock) > 100) aiHealth = 'stale';
 
-			return { ...g, aiHealth };
+			return {
+				...product,
+				stock: Number(product.stock) || 0,
+				skuImport: stats.import ?? '—',
+				skuExport: stats.export ?? '—',
+				memberIds: [product.id],
+				groupKey: product.id,
+				aiHealth,
+			};
 		});
-	}, [products, inventoryLogs, orders]);
+	}, [products, inventoryReportRows]);
 
 	const handleAddProduct = async (e: React.FormEvent) => {
 		e.preventDefault();
@@ -475,66 +398,37 @@ const InventoryPage = () => {
 
 			setIsSaving(true);
 
-			// NEW: Check if SKU exists for this Admin
+			// Duplicate SKUs remain separate products unless explicitly linked.
 			if (formData.sku) {
 				const normalize = (s: string) => String(s || '').toLowerCase().replace(/\s+/g, '').trim();
 				const cleanSku = normalize(formData.sku);
 				const isDuplicate = products.some(p => normalize(p.sku) === cleanSku);
 
 				if (isDuplicate) {
-					showToast(`Lưu ý: Mã SKU "${formData.sku}" đã tồn tại. Hệ thống sẽ gộp chung tồn kho cho các sản phẩm cùng mã.`, "warning");
+					showToast(`Lưu ý: SKU "${formData.sku}" đã tồn tại. Sản phẩm vẫn có tồn riêng; chỉ dùng chung kho khi liên kết rõ ràng.`, "warning");
 				}
 			}
 
-			// If linked, initialize stock on source or keep 0
-			const finalStock = formData.linkedProductId ? 0 : formData.stock;
-			const targetId = formData.linkedProductId || '';
-
-			const newProdRef = await addDoc(collection(db, 'products'), {
-				...formData,
-				stock: finalStock,
-				createdAt: serverTimestamp(),
+			const stockSource = formData.linkedProductId
+				? resolveInventoryStockProduct(
+					{ id: 'new-product', linkedProductId: formData.linkedProductId, unit: formData.unit },
+					products,
+				)
+				: null;
+			await commitProductCreationWithOpening(db, {
+				stockProductId: stockSource?.id,
+				openingQty: Number(formData.stock) || 0,
 				ownerId: owner.ownerId,
+				userId: auth.currentUser?.uid || '',
+				userName: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
+				productData: {
+				...formData,
 				ownerEmail: owner.ownerEmail,
 				createdBy: auth.currentUser?.uid,
 				createdByEmail: auth.currentUser?.email,
-				linkedProductId: formData.linkedProductId || ''
+				linkedProductId: formData.linkedProductId || '',
+				},
 			});
-
-			// Log Add Product
-			await addDoc(collection(db, 'audit_logs'), {
-				action: 'Thêm sản phẩm mới',
-				user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-				userId: auth.currentUser?.uid || "",
-				ownerId: owner.ownerId,
-				details: `Đã thêm sản phẩm: ${formData.name} ${formData.linkedProductId ? '(Liên kết kho)' : ''}`,
-				createdAt: serverTimestamp()
-			});
-
-			// NEW: Inventory Log for Initial Stock
-			if (formData.stock > 0) {
-				if (formData.linkedProductId) {
-					// Update Source Stock
-					const sourceRef = doc(db, 'products', formData.linkedProductId);
-					await updateDoc(sourceRef, {
-						stock: increment(formData.stock)
-					});
-				}
-
-				await addDoc(collection(db, 'inventory_logs'), {
-					productId: formData.linkedProductId || newProdRef.id,
-					targetProductId: formData.linkedProductId ? newProdRef.id : '',
-					type: 'init',
-					productName: formData.name,
-					sku: formData.sku || '',
-					unit: formData.unit || '',
-					qty: formData.stock,
-					note: formData.linkedProductId ? `Khởi tạo & Cộng vào kho nguồn` : 'Khởi tạo số dư đầu kỳ',
-					ownerId: owner.ownerId,
-					user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-					createdAt: serverTimestamp()
-				});
-			}
 
 			window.history.back();
 			showToast("Thêm sản phẩm thành công", "success");
@@ -562,55 +456,31 @@ const InventoryPage = () => {
 				const isDuplicate = products.some(p => p.id !== selectedProduct.id && normalize(p.sku) === cleanSku);
 
 				if (isDuplicate) {
-					showToast(`Lưu ý: Mã SKU "${formData.sku}" đã trùng với sản phẩm khác. Tồn kho sẽ được gộp chung.`, "warning");
+					showToast(`Lưu ý: SKU "${formData.sku}" đã tồn tại. Sản phẩm vẫn có tồn riêng; chỉ dùng chung kho khi liên kết rõ ràng.`, "warning");
 				}
 			}
-			const batch = writeBatch(db);
-			const prodRef = doc(db, 'products', selectedProduct.id);
-
-			const oldStock = Number(selectedProduct.stock) || 0;
+			const stockSource = resolveInventoryStockProduct(selectedProduct, products);
+			const oldStock = Number(stockSource.stock) || 0;
 			const newStock = Number(formData.stock) || 0;
-			const stockDiff = newStock - oldStock;
+			const expectedUpdatedAt =
+				typeof stockSource.updatedAt === 'string' ? stockSource.updatedAt : undefined;
 
-			batch.update(prodRef, {
-				...formData,
-				updatedAt: serverTimestamp(),
-				updatedBy: auth.currentUser?.uid
-			});
-
-			if (stockDiff !== 0) {
-				const logRef = doc(collection(db, 'inventory_logs'));
-				batch.set(logRef, {
-					productId: selectedProduct.id,
-					type: 'audit',
-					diffType: stockDiff > 0 ? 'increase' : 'decrease',
-					productName: formData.name,
-					sku: formData.sku || '',
-					unit: formData.unit || '',
-					qty: Math.abs(stockDiff),
-					note: `Chỉnh sửa thủ công: ${oldStock} -> ${newStock}`,
-					ownerId: owner.ownerId,
-					user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-					createdAt: serverTimestamp()
-				});
-			}
-
-			// Log Audit Trail
-			const auditTrailRef = doc(collection(db, 'audit_logs'));
-			batch.set(auditTrailRef, {
-				action: 'Cập nhật sản phẩm',
-				user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-				userId: auth.currentUser?.uid || "",
+			await commitProductUpdateWithAudit(db, {
+				productId: selectedProduct.id,
+				stockProductId: stockSource.id,
+				formData,
+				oldStock,
+				newStock,
+				expectedUpdatedAt,
 				ownerId: owner.ownerId,
-				details: `Đã cập nhật sản phẩm: ${formData.name}${stockDiff !== 0 ? ` (Điều chỉnh kho: ${stockDiff})` : ''}`,
-				createdAt: serverTimestamp()
+				userId: auth.currentUser?.uid || '',
+				userName: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
 			});
-
-			await batch.commit();
 			window.history.back();
 			showToast("Cập nhật sản phẩm thành công", "success");
-		} catch (error) {
-			showToast("Lỗi khi cập nhật sản phẩm", "error");
+		} catch (error: any) {
+			const classified = classifyBatchError(error);
+			showToast(classified.message, classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning');
 		} finally {
 			setIsSaving(false);
 		}
@@ -762,6 +632,13 @@ const InventoryPage = () => {
 
 
 	const openEdit = (product: any) => {
+		let stockSource: any;
+		try {
+			stockSource = resolveInventoryStockProduct(product, products);
+		} catch (error: any) {
+			showToast(error?.message || 'Không thể xác định kho liên kết của sản phẩm.', 'error');
+			return;
+		}
 		setSelectedProduct(product);
 		setFormData({
 			name: product.name || '',
@@ -770,7 +647,7 @@ const InventoryPage = () => {
 			category: product.category || 'Tôn lợp',
 			priceImport: product.priceImport || 0,
 			priceSell: product.priceSell || 0,
-			stock: product.stock || 0,
+			stock: Number(stockSource.stock) || 0,
 			unit: product.unit || 'm2',
 			imageUrl: product.imageUrl || '',
 			note: product.note || '',
@@ -1129,6 +1006,19 @@ const InventoryPage = () => {
 					)}
 				</div>
 			</header>
+			<div className="px-4 md:px-8 pt-3">
+				<PendingActionRecoveryBanner
+					scopePrefixes={['manual_inventory', 'product_edit:']}
+					title="Thao tác tồn kho đang chờ xác nhận từ phiên trước"
+					showToast={showToast}
+					onRecovered={() => {
+						import('../services/firebase').then(m => {
+							m.refreshCollection('products');
+							m.refreshCollection('inventory_logs');
+						});
+					}}
+				/>
+			</div>
 
 			{showImport && (
 				<BulkImport
@@ -1327,6 +1217,17 @@ const InventoryPage = () => {
 								</div>
 							</div>
 						</div>
+
+						<InventoryPeriodReportPanel
+							products={paginatedProducts}
+							rows={inventoryReportRows}
+							fromDate={inventoryReport.fromDate}
+							toDate={inventoryReport.toDate}
+							setFromDate={inventoryReport.setFromDate}
+							setToDate={inventoryReport.setToDate}
+							loading={inventoryReport.loading}
+							error={inventoryReport.error}
+						/>
 
 						{/* Table - Desktop */}
 						<InventoryDesktopTable

@@ -131,7 +131,6 @@ const Login = () => {
 			};
 			setApiCredentials('', ownerId);
 			localStorage.setItem('dunvex_user_session', JSON.stringify(sessionObj));
-			window.dispatchEvent(new CustomEvent('dunvex_login', { detail: sessionObj }));
 			
 			// Tải và cài đặt chứng chỉ bản quyền (offline-proof license) ngay khi đăng nhập
 			try {

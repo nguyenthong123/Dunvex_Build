@@ -7,6 +7,7 @@
 
 import { Capacitor } from '@capacitor/core';
 import { clearSQLiteSession, getCurrentSessionUser, getSessionToken } from './sqliteSession';
+import type { InventoryPeriodReport } from './inventoryReport';
 
 const isStandaloneDesktopOrMobile = typeof window !== 'undefined' && (
   window.location.port === '41738' ||
@@ -85,8 +86,11 @@ async function apiFetch<T = any>(url: string, options: RequestInit = {}): Promis
   }
 
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(err.error || `API Error: ${res.status}`);
+    const errBody = await res.json().catch(() => ({ error: res.statusText }));
+    const error: any = new Error(errBody.error || `API Error: ${res.status}`);
+    error.status = res.status;
+    if (errBody.code) error.code = errBody.code;
+    throw error;
   }
 
   const json = await res.json();
@@ -184,6 +188,14 @@ export async function getCollectionStats(
   return { count: result.count || 0, totalAmount: result.totalAmount || 0, totalProfit: result.totalProfit || 0 };
 }
 
+export async function getInventoryPeriodReport(
+  from: string,
+  to: string,
+): Promise<InventoryPeriodReport> {
+  const params = new URLSearchParams({ from, to });
+  return apiFetch<InventoryPeriodReport>(`${API_BASE}/_inventory-summary?${params.toString()}`);
+}
+
 /** Get single document by ID */
 export async function getDocument(collection: string, id: string): Promise<ApiDocument | null> {
   try {
@@ -196,7 +208,7 @@ export async function getDocument(collection: string, id: string): Promise<ApiDo
   }
 }
 
-function localInvalidate(collection: string) {
+export function localInvalidate(collection: string) {
   try {
     triggerCollectionReload(collection);
     window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection } }));
@@ -398,15 +410,29 @@ export async function deleteDocument(collection: string, id: string): Promise<vo
   }
 }
 
+export interface BatchWritePrecondition {
+  minStock?: number;
+  expectedStock?: number;
+  expectedUpdatedAt?: string;
+}
+
+export interface BatchWriteOperation {
+  type: 'create' | 'update' | 'delete';
+  collection: string;
+  id?: string;
+  data?: Record<string, any>;
+  precondition?: BatchWritePrecondition;
+}
+
+export interface BatchWriteOptions {
+  idempotencyKey?: string;
+}
+
 /** Batch write operations */
 export async function batchWrite(
-  operations: Array<{
-    type: 'create' | 'update' | 'delete';
-    collection: string;
-    id?: string;
-    data?: Record<string, any>;
-  }>
-): Promise<void> {
+  operations: BatchWriteOperation[],
+  options?: BatchWriteOptions,
+): Promise<any> {
   // Optimistic updates for listeners
   for (const op of operations) {
     if (op.type === 'delete' && op.id) {
@@ -424,12 +450,37 @@ export async function batchWrite(
     }
   }
 
-  await apiFetch(`${API_BASE}/_batch`, {
+  const headers: Record<string, string> = {};
+  if (options?.idempotencyKey) {
+    headers['x-idempotency-key'] = options.idempotencyKey;
+  }
+
+  const result = await apiFetch(`${API_BASE}/_batch`, {
     method: 'POST',
-    body: JSON.stringify({ operations }),
+    headers,
+    body: JSON.stringify({
+      operations,
+      ...(options?.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}),
+    }),
   });
   const uniqueCollections = Array.from(new Set(operations.map(o => o.collection)));
   uniqueCollections.forEach(localInvalidate);
+  return result;
+}
+
+export interface IdempotencyStatusResponse {
+  exists: boolean;
+  status: 'committed' | 'not_found';
+  actionId: string;
+  payloadHash?: string;
+  createdAt?: string;
+}
+
+/** Check whether a previously submitted batch idempotencyKey was already committed on the server */
+export async function checkBatchIdempotency(actionId: string): Promise<IdempotencyStatusResponse> {
+  return apiFetch<IdempotencyStatusResponse>(
+    `${API_BASE}/_batch/idempotency/${encodeURIComponent(actionId)}`,
+  );
 }
 
 // ─── Realtime via Server-Sent Events (SSE) ───────────────────

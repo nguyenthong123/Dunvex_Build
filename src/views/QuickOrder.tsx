@@ -8,6 +8,8 @@ import { OrderFooter } from '../components/orders/OrderFooter';
 import { useNavigate, useParams, useLocation } from 'react-router-dom';
 import { useOwner } from '../hooks/useOwner';
 import { useToast } from '../components/shared/Toast';
+import { refreshCollection } from '../services/firebase';
+import { PendingActionRecoveryBanner } from '../components/shared/PendingActionRecoveryBanner';
 import { useOrderForm } from '../hooks/useOrderForm';
 
 const QuickOrder = () => {
@@ -64,6 +66,18 @@ const QuickOrder = () => {
 
 	return (
 		<div className="min-h-screen bg-[#f8f9fb] dark:bg-slate-950 p-4 md:p-8 font-sans pb-32 md:pb-8 transition-colors duration-300">
+			<div className="max-w-[1000px] mx-auto px-2">
+				<PendingActionRecoveryBanner
+					scopePrefixes={['order_create', 'order_edit:']}
+					title="Đơn hàng đang chờ xác nhận từ phiên trước"
+					showToast={showToast}
+					onRecovered={() => {
+						refreshCollection('orders');
+						refreshCollection('products');
+						refreshCollection('customers');
+					}}
+				/>
+			</div>
 			{/* TOP HEADER */}
 			<div className="max-w-[1000px] mx-auto mb-8 flex flex-col md:flex-row md:items-center justify-between gap-6 px-2">
 				<div className="flex items-center gap-4">

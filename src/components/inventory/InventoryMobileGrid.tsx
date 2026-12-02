@@ -14,7 +14,7 @@ interface InventoryMobileGridProps {
 	hasManagePermission: boolean;
 	getImageUrl: (url: string) => string;
 	formatPrice: (price: number) => string;
-	getProductInventoryStats: (id: string) => { import: number; export: number };
+	getProductInventoryStats: (id: string) => { import: number | null; export: number | null };
 	expandedSkus: Set<string>;
 	setExpandedSkus: React.Dispatch<React.SetStateAction<Set<string>>>;
 }
@@ -141,12 +141,12 @@ const InventoryMobileGrid: React.FC<InventoryMobileGridProps> = ({
 								</div>
 
 								<div className="grid grid-cols-2 gap-2 mb-4">
-									<div className="bg-slate-50/50 dark:bg-slate-800/30 p-2 rounded-lg text-center" title="Số lượng nhập từ các biến động kho gần đây">
-										<p className="text-[8px] font-black text-slate-400 uppercase mb-0.5">Nhập gần đây</p>
+									<div className="bg-slate-50/50 dark:bg-slate-800/30 p-2 rounded-lg text-center" title="Số lượng nhập trong kỳ báo cáo theo productId">
+										<p className="text-[8px] font-black text-slate-400 uppercase mb-0.5">Nhập kỳ</p>
 										<p className="text-xs font-bold text-slate-600 dark:text-slate-400">{product.skuImport}</p>
 									</div>
-									<div className="bg-slate-50/50 dark:bg-slate-800/30 p-2 rounded-lg text-center" title="Số lượng xuất từ các biến động kho gần đây">
-										<p className="text-[8px] font-black text-slate-400 uppercase mb-0.5">Xuất gần đây</p>
+									<div className="bg-slate-50/50 dark:bg-slate-800/30 p-2 rounded-lg text-center" title="Số lượng xuất trong kỳ báo cáo theo productId">
+										<p className="text-[8px] font-black text-slate-400 uppercase mb-0.5">Xuất kỳ</p>
 										<p className="text-xs font-bold text-orange-600">{product.skuExport}</p>
 									</div>
 								</div>

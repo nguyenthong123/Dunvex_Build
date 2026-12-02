@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import express from 'express';
 import rateLimit from 'express-rate-limit';
 import * as db from '../db.js';
 import { resolveSession } from '../auth-session.js';
 import { dispatchNotification } from '../telegram-helper.js';
 import { ioInstance } from '../signaling.js';
+import { calculateInventorySummary } from '../inventory-summary.js';
 
 function notifyOwnerDevices(ownerId, collections, senderDeviceId = '') {
   if (!ioInstance || !ownerId) return;
@@ -219,6 +221,34 @@ router.get('/stream', requireAuth, (req, res) => {
     clearInterval(keepAliveInterval);
     db.dbEvents.off('change', onChange);
   });
+});
+
+// Web inventory reports are aggregated on VPS. Only the per-product period totals
+// are returned; the browser never downloads the inventory log history for this report.
+router.get('/_inventory-summary', requireAuth, (req, res) => {
+  const from = Date.parse(String(req.query.from || ''));
+  const to = Date.parse(String(req.query.to || ''));
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) {
+    return res.status(400).json({ error: 'Khoảng thời gian báo cáo không hợp lệ.' });
+  }
+
+  try {
+    const ownerId = req.verifiedOwnerId;
+    const products = db.getAll('products', {
+      where: [{ field: 'ownerId', op: '==', value: ownerId }],
+    }).filter((product) => !product?.deletedAt && !product?.deleted && !product?.is_deleted);
+    const logs = db.getAll('inventory_logs', {
+      where: [{ field: 'ownerId', op: '==', value: ownerId }],
+    });
+    res.json({
+      from: new Date(from).toISOString(),
+      to: new Date(to).toISOString(),
+      rows: calculateInventorySummary(products, logs, from, to),
+    });
+  } catch (err) {
+    console.error('[data-api] Inventory summary failed:', err);
+    res.status(500).json({ error: 'Không thể tổng hợp báo cáo tồn kho.' });
+  }
 });
 
 // GET /:collection — requires auth, auto-filter by ownerId, 30s cache + request dedup
@@ -579,6 +609,53 @@ router.all('/trash/:id/purge', requireAuth, (req, res) => {
   }
 });
 
+function canonicalizeForHash(val) {
+  if (val === null || val === undefined) return null;
+  if (Array.isArray(val)) return val.map(canonicalizeForHash);
+  if (typeof val === 'object') {
+    const out = {};
+    for (const k of Object.keys(val).sort()) {
+      out[k] = canonicalizeForHash(val[k]);
+    }
+    return out;
+  }
+  return val;
+}
+
+function hashBatchOperations(operations) {
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalizeForHash(operations)))
+    .digest('hex');
+}
+
+function createBatchError(statusCode, code, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
+// GET /_batch/idempotency/:actionId — Check if an actionId was already committed for this owner
+router.get('/_batch/idempotency/:actionId', requireAuth, (req, res) => {
+  const ownerId = req.verifiedOwnerId;
+  const actionId = String(req.params.actionId || '').trim();
+  if (!actionId) {
+    return res.status(400).json({ error: 'actionId is required' });
+  }
+  const idempotencyDocId = `${ownerId}:${actionId}`;
+  const existing = db.getById('idempotency_keys', idempotencyDocId);
+  if (!existing) {
+    return res.json({ exists: false, status: 'not_found', actionId });
+  }
+  return res.json({
+    exists: true,
+    status: 'committed',
+    actionId,
+    payloadHash: existing.payloadHash || '',
+    createdAt: existing.createdAt || '',
+  });
+});
+
 // POST /_batch — Apply all write operations atomically
 router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
   const { operations } = req.body;
@@ -587,13 +664,34 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
   }
 
   const ownerId = req.verifiedOwnerId;
+  const rawIdempotencyKey = String(req.body?.idempotencyKey || req.headers['x-idempotency-key'] || '').trim();
+  const idempotencyDocId = rawIdempotencyKey ? `${ownerId}:${rawIdempotencyKey}` : '';
+  const payloadHash = idempotencyDocId ? hashBatchOperations(operations) : '';
   const changedCollections = new Set();
   const afterCommit = [];
+  let deduplicated = false;
 
   try {
     db.withTransaction(() => {
+      if (idempotencyDocId) {
+        const existingKey = db.getById('idempotency_keys', idempotencyDocId);
+        if (existingKey) {
+          if (existingKey.payloadHash && existingKey.payloadHash !== payloadHash) {
+            throw createBatchError(
+              409,
+              'IDEMPOTENCY_CONFLICT',
+              'Idempotency key đã được sử dụng với payload khác.',
+            );
+          }
+          deduplicated = true;
+          return;
+        }
+      }
+
+      const affectedCustomerIds = new Set();
+
       for (const op of operations) {
-        const { type, collection, id, data } = op;
+        const { type, collection, id, data, precondition } = op;
         if (!collection || !type) continue;
         changedCollections.add(collection);
 
@@ -601,18 +699,58 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
           const createData = { ...(data || {}), ownerId: data?.ownerId || ownerId };
           if (collection === 'orders') {
             applyCouponToOrder(createData, createData.ownerId);
+            if (createData.customerId) affectedCustomerIds.add(createData.customerId);
+          } else if (collection === 'payments' && createData.customerId) {
+            affectedCustomerIds.add(createData.customerId);
           }
           db.create(collection, createData, id);
         } else if (type === 'update') {
           if (!id) continue;
           const existing = db.getById(collection, id);
           if (existing) {
+            if (precondition && typeof precondition === 'object') {
+              const currentStock = Number(existing.stock) || 0;
+              if (precondition.expectedStock !== undefined) {
+                const expected = Number(precondition.expectedStock) || 0;
+                if (Math.abs(currentStock - expected) > 0.001) {
+                  throw createBatchError(
+                    409,
+                    'STOCK_CONFLICT',
+                    `Tồn kho "${existing.name || id}" đã thay đổi (${expected} -> ${currentStock}). Vui lòng tải lại trước khi lưu.`,
+                  );
+                }
+              }
+              if (precondition.expectedUpdatedAt !== undefined && existing.updatedAt) {
+                if (String(existing.updatedAt) !== String(precondition.expectedUpdatedAt)) {
+                  throw createBatchError(
+                    409,
+                    'STOCK_CONFLICT',
+                    `Dữ liệu "${existing.name || id}" đã được cập nhật từ phiên khác. Vui lòng tải lại.`,
+                  );
+                }
+              }
+              if (precondition.minStock !== undefined) {
+                const minRequired = Number(precondition.minStock) || 0;
+                if (currentStock + 1e-6 < minRequired) {
+                  throw createBatchError(
+                    409,
+                    'INSUFFICIENT_STOCK',
+                    `Tồn kho "${existing.name || id}" không đủ: còn ${currentStock}, cần ${minRequired}`,
+                  );
+                }
+              }
+            }
+
             const updateData = { ...(data || {}) };
             for (const [k, v] of Object.entries(updateData)) {
               if (typeof v === 'string' && v.startsWith('__inc__')) {
                 const incVal = Number(v.replace('__inc__', '')) || 0;
-                updateData[k] = (Number(existing[k]) || 0) + incVal;
+                updateData[k] = Math.round(((Number(existing[k]) || 0) + incVal + Number.EPSILON) * 1000) / 1000;
               }
+            }
+            if (collection === 'orders' || collection === 'payments') {
+              if (existing.customerId) affectedCustomerIds.add(existing.customerId);
+              if (updateData.customerId) affectedCustomerIds.add(updateData.customerId);
             }
             db.update(collection, id, updateData);
           }
@@ -636,11 +774,36 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
               softDeleteDoc(collection, id, existing, req, afterCommit);
             }
             const customerId = cascadeDebtCleanup(collection, id, existing);
-            if (customerId) recalcCustomerDebt(customerId);
+            if (customerId) {
+              affectedCustomerIds.add(customerId);
+              changedCollections.add('debts');
+              changedCollections.add('customers');
+            }
           }
         }
       }
+
+      for (const cid of affectedCustomerIds) {
+        if (cid && !String(cid).startsWith('guest_')) {
+          recalcCustomerDebt(cid);
+          changedCollections.add('customers');
+        }
+      }
+
+      if (idempotencyDocId) {
+        db.create('idempotency_keys', {
+          ownerId,
+          key: rawIdempotencyKey,
+          payloadHash,
+          count: operations.length,
+          createdAt: new Date().toISOString(),
+        }, idempotencyDocId);
+      }
     });
+
+    if (deduplicated) {
+      return res.json({ success: true, deduplicated: true, count: operations.length });
+    }
 
     for (const notify of afterCommit) {
       try {
@@ -658,6 +821,9 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
 
     res.json({ success: true, count: operations.length });
   } catch (err) {
+    if (err.statusCode) {
+      return res.status(err.statusCode).json({ error: err.message, code: err.code });
+    }
     console.error('Batch write error:', err);
     res.status(500).json({ error: err.message });
   }

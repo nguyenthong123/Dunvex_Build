@@ -3,10 +3,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 
 // Mock dependencies of useOrderForm
-const mockProducts = [
+const mockProducts: any[] = [
   { id: 'prod-1', name: 'Xi măng Hà Tiên', sku: 'XM-HT-01', price: 1000000, priceSell: 1000000, priceImport: 800000, stock: 100, approvalStatus: 'approved' },
   { id: 'prod-2', name: 'Cát xây dựng', sku: 'CAT-XD-01', price: 500000, priceSell: 500000, priceImport: 300000, stock: 50, approvalStatus: 'approved' }
 ];
+const defaultMockProducts = mockProducts.map((product) => ({ ...product }));
 
 const mockCustomers = [
   { id: 'cust-1', name: 'Nguyễn Văn A', phone: '0901234567', debt: 100000, totalDebt: 100000, creditLimit: 5000000, approvalStatus: 'approved' }
@@ -171,12 +172,39 @@ describe('WEB-06 Suite: Chiết khấu thủ công, ghi chú và các trường 
   const owner = { ownerId: 'owner-1', ownerEmail: 'owner@example.com', role: 'admin' };
 
   beforeEach(() => {
+    mockProducts.splice(0, mockProducts.length, ...defaultMockProducts);
     mockRebates = [];
     capturedBatchWrites = [];
     store.orders = {};
     store.debts = {};
     store.coupons = {};
     store.customers['cust-1'] = { id: 'cust-1', name: 'Nguyễn Văn A', phone: '0901234567', debt: 100000, totalDebt: 100000 };
+  });
+
+  it('uses explicit linked stock and never aggregates duplicate or accented SKUs for sales', () => {
+    mockProducts.splice(0, mockProducts.length,
+      { id: 'duplicate-a', name: 'A', sku: 'DUP-1', unit: 'kg', stock: 2, approvalStatus: 'approved' },
+      { id: 'duplicate-b', name: 'B', sku: 'DUP1', unit: 'kg', stock: 9, approvalStatus: 'approved' },
+      { id: 'accent-a', name: 'Cafe A', sku: 'Cà phê', unit: 'kg', stock: 0.25, approvalStatus: 'approved' },
+      { id: 'accent-b', name: 'Cafe B', sku: 'CA PHE', unit: 'kg', stock: 4, approvalStatus: 'approved' },
+      { id: 'stock-source', name: 'Source', sku: 'LINK', unit: 'piece', stock: 6.5, approvalStatus: 'approved' },
+      { id: 'linked-alias', name: 'Alias', sku: 'LINK', unit: 'piece', stock: 0, linkedProductId: 'stock-source', approvalStatus: 'approved' },
+    );
+    const showToast = vi.fn();
+    const { result } = renderHook(() => useOrderForm({ owner, showToast, location: {} }));
+
+    expect(result.current.getEffectiveStock(mockProducts[0])).toBe(2);
+    expect(result.current.getEffectiveStock(mockProducts[1])).toBe(9);
+    expect(result.current.getEffectiveStock(mockProducts[2])).toBe(0.25);
+    expect(result.current.getEffectiveStock(mockProducts[3])).toBe(4);
+    expect(result.current.getEffectiveStock(mockProducts[5])).toBe(6.5);
+    expect(result.current.getEffectiveStock({
+      id: 'broken-alias',
+      name: 'Broken alias',
+      unit: 'piece',
+      linkedProductId: 'missing-source',
+    })).toBeNull();
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('Không tìm thấy sản phẩm kho liên kết'), 'error');
   });
 
   it('Ca 1 (Tối thiểu): Tiền hàng 1.000.000đ + phí 20.000đ − chiết khấu tay 50.000đ = 970.000đ; ghi chú "Giao buổi chiều" — sau lưu & reload phải giữ đủ', async () => {

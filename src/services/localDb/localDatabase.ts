@@ -14,6 +14,25 @@ import type {
 const DB_NAME = 'dunvex_offline_db';
 const DB_VERSION = 3;
 
+export interface LocalAtomicOperation {
+  type: 'create' | 'update' | 'delete';
+  collection: string;
+  id: string;
+  data?: Record<string, any>;
+  precondition?: {
+    minStock?: number;
+    expectedStock?: number;
+    expectedUpdatedAt?: string;
+  };
+}
+
+export interface RemoteMergeGuard {
+  syncStatus: number;
+  localMutationVersion: string | null;
+}
+
+export type RemoteMergeGuards = Record<string, Record<string, RemoteMergeGuard>>;
+
 function isWindowsNativeApp(): boolean {
   return typeof window !== 'undefined' && (window as any).chrome?.webview !== undefined;
 }
@@ -34,7 +53,7 @@ function getNativeRecordColumns(collectionName: string): string {
     : 'data_json, ownerId, sync_status, updated_at';
 }
 
-function parseSqliteRow(row: any): any {
+function parseSqliteRow(row: any, includeLocalMutationVersion = false): any {
   if (!row) return null;
   let parsed: any = {};
   if (row.data_json) {
@@ -46,7 +65,26 @@ function parseSqliteRow(row: any): any {
   }
   const merged = { ...parsed, ...row };
   delete merged.data_json;
+  if (!includeLocalMutationVersion) delete merged.__localMutationVersion;
   return merged;
+}
+
+function canonicalizeForHash(value: any): any {
+  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.keys(value).sort().map((key) => [key, canonicalizeForHash(value[key])]),
+  );
+}
+
+async function hashAtomicOperations(operations: LocalAtomicOperation[]): Promise<string> {
+  const cryptoApi = globalThis.crypto;
+  if (!cryptoApi?.subtle) {
+    throw new Error('Không thể xác thực khóa retry vì Web Crypto không khả dụng.');
+  }
+  const payload = JSON.stringify(canonicalizeForHash(operations));
+  const digest = await cryptoApi.subtle.digest('SHA-256', new TextEncoder().encode(payload));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 class LocalDatabase {
@@ -257,12 +295,230 @@ class LocalDatabase {
     };
   }
 
-  async saveDoc(collectionName: string, id: string, data: Record<string, any>, syncStatus = 0): Promise<void> {
+  private createRemoteNativeUpsert(
+    collectionName: string,
+    record: Record<string, any>,
+    ownerId: string,
+    guard?: RemoteMergeGuard,
+  ): SQLiteBatchStatement {
+    const upsert = this.createNativeUpsert(collectionName, record, ownerId);
+    const match = upsert.sql.match(/^INSERT OR REPLACE INTO (\w+) \(([^)]+)\)\s+VALUES \(([^)]+)\)$/is);
+    if (!match) throw new Error(`Không thể tạo câu lệnh nhận dữ liệu đồng bộ cho ${collectionName}.`);
+
+    const [, table, rawColumns, values] = match;
+    const columns = rawColumns.split(',').map((column) => column.trim());
+    const keyColumn = table === 'generic_documents' ? 'composite_key' : 'id';
+    const mutableColumns = columns.filter((column) => column !== keyColumn);
+    return {
+      sql: `INSERT INTO ${table} (${rawColumns}) VALUES (${values})
+            ON CONFLICT(${keyColumn}) DO UPDATE SET
+              ${mutableColumns.map((column) => `${column} = excluded.${column}`).join(', ')}
+            WHERE ${table}.ownerId = excluded.ownerId
+              AND ? = 1
+              AND ${table}.sync_status = ?
+              AND json_extract(${table}.data_json, '$.__localMutationVersion') IS ?`,
+      params: [
+        ...(upsert.params || []),
+        guard?.syncStatus === 1 ? 1 : 0,
+        guard?.syncStatus ?? 0,
+        guard?.localMutationVersion ?? null,
+      ],
+    };
+  }
+
+  async captureRemoteMergeGuards(
+    collections: string[],
+    ownerId = getActiveOwnerId(),
+  ): Promise<RemoteMergeGuards> {
+    if (!ownerId) return {};
+    await this.nativeReadyPromise;
+    const guards: RemoteMergeGuards = {};
+    const coreCollections = new Set(['customers', 'products', 'orders', 'order_items']);
+    const uniqueCollections = Array.from(new Set(collections));
+
+    if (nativeSqlite.isAvailable()) {
+      for (const collectionName of uniqueCollections) {
+        const rows = coreCollections.has(collectionName)
+          ? await nativeSqlite.query(
+              `SELECT id, ownerId, sync_status, data_json FROM ${collectionName} WHERE ownerId = ?`,
+              [ownerId],
+            )
+          : await nativeSqlite.query(
+              'SELECT id, ownerId, sync_status, data_json FROM generic_documents WHERE collection = ? AND ownerId = ?',
+              [collectionName, ownerId],
+            );
+        const collectionGuards: Record<string, RemoteMergeGuard> = {};
+        for (const row of rows) {
+          const record = parseSqliteRow(row, true);
+          if (!record?.id || record.ownerId !== ownerId) continue;
+          collectionGuards[String(record.id)] = {
+            syncStatus: Number(record.sync_status) || 0,
+            localMutationVersion: typeof record.__localMutationVersion === 'string'
+              ? record.__localMutationVersion
+              : null,
+          };
+        }
+        guards[collectionName] = collectionGuards;
+      }
+      return guards;
+    }
+
+    const db = await this.init();
+    for (const collectionName of uniqueCollections) {
+      const storeName = coreCollections.has(collectionName) ? collectionName : 'generic_documents';
+      const rows = await db.getAll(storeName as any);
+      const collectionGuards: Record<string, RemoteMergeGuard> = {};
+      for (const record of rows) {
+        if (
+          record?.ownerId !== ownerId ||
+          (!coreCollections.has(collectionName) && record.collection !== collectionName)
+        ) continue;
+        collectionGuards[String(record.id)] = {
+          syncStatus: Number(record.sync_status) || 0,
+          localMutationVersion: typeof record.__localMutationVersion === 'string'
+            ? record.__localMutationVersion
+            : null,
+        };
+      }
+      guards[collectionName] = collectionGuards;
+    }
+    return guards;
+  }
+
+  private createNativeUpdate(
+    collectionName: string,
+    id: string,
+    patch: Record<string, any>,
+    ownerId: string,
+    actionKey: string,
+    pendingValue: string,
+    precondition?: LocalAtomicOperation['precondition'],
+    requireMatch = true,
+    localMutationVersion?: string,
+  ): SQLiteBatchStatement[] {
+    const isCore = ['customers', 'products', 'orders', 'order_items'].includes(collectionName);
+    const table = isCore ? collectionName : 'generic_documents';
+    const keyColumn = isCore ? 'id' : 'composite_key';
+    const keyValue = isCore ? id : `${collectionName}:${id}`;
+    const fields = Object.entries({
+      ...patch,
+      ...(localMutationVersion ? { __localMutationVersion: localMutationVersion } : {}),
+    }).filter(([, value]) => value !== undefined);
+    const jsonArgs: any[] = [];
+    const jsonPairs: string[] = [];
+
+    for (const [field, value] of fields) {
+      const path = `$.${JSON.stringify(field)}`;
+      if (typeof value === 'string' && value.startsWith('__inc__')) {
+        const incrementBy = Number(value.slice('__inc__'.length));
+        if (!Number.isFinite(incrementBy)) throw new Error(`Giá trị tăng tồn không hợp lệ cho ${field}.`);
+        jsonPairs.push('?, COALESCE(CAST(json_extract(data_json, ?) AS REAL), 0) + ?');
+        jsonArgs.push(path, path, incrementBy);
+      } else {
+        jsonPairs.push('?, json(?)');
+        jsonArgs.push(path, JSON.stringify(value));
+      }
+    }
+
+    const dataJsonExpression = jsonPairs.length
+      ? `json_set(data_json, ${jsonPairs.join(', ')})`
+      : 'data_json';
+    const assignments = [`data_json = ${dataJsonExpression}`, 'sync_status = 0'];
+    const params: any[] = [...jsonArgs];
+
+    const indexedColumns: Record<string, Record<string, string>> = {
+      customers: { customer_code: 'customer_code', name: 'name', phone: 'phone', address: 'address', is_deleted: 'is_deleted' },
+      products: {
+        name: 'name',
+        unit: 'unit',
+        sku: 'product_code',
+        product_code: 'product_code',
+        priceSell: 'base_price',
+        base_price: 'base_price',
+        local_image_path: 'local_image_path',
+        is_deleted: 'is_deleted',
+      },
+      orders: {
+        order_code: 'order_code',
+        customer_id: 'customer_id',
+        total_amount: 'total_amount',
+        note: 'note',
+        is_printed: 'is_printed',
+        local_image_path: 'local_image_path',
+        image_sync_status: 'image_sync_status',
+        created_at: 'created_at',
+        is_deleted: 'is_deleted',
+      },
+      order_items: {
+        order_id: 'order_id',
+        product_id: 'product_id',
+        quantity: 'quantity',
+        unit_price: 'unit_price',
+        amount: 'amount',
+        product_name: 'product_name',
+        unit: 'unit',
+      },
+    };
+    const indexedAssignments = new Map<string, any>();
+    for (const [field, value] of fields) {
+      const column = indexedColumns[collectionName]?.[field];
+      if (column) indexedAssignments.set(column, value);
+    }
+    for (const [column, value] of indexedAssignments) {
+      if (typeof value === 'string' && value.startsWith('__inc__')) {
+        const incrementBy = Number(value.slice('__inc__'.length));
+        if (!Number.isFinite(incrementBy)) throw new Error(`Giá trị tăng không hợp lệ cho ${column}.`);
+        assignments.push(`${column} = COALESCE(${column}, 0) + ?`);
+        params.push(incrementBy);
+      } else {
+        assignments.push(`${column} = ?`);
+        params.push(value);
+      }
+    }
+    if (isCore) {
+      assignments.push('updated_at = ?');
+      params.push(patch.updated_at ?? patch.updatedAt ?? Date.now());
+    }
+
+    const where = [`${keyColumn} = ?`, 'ownerId = ?', '(SELECT key_value FROM app_metadata WHERE key_name = ?) = ?'];
+    params.push(keyValue, ownerId, actionKey, pendingValue);
+    if (collectionName === 'products' && precondition?.expectedStock !== undefined) {
+      where.push("ABS(COALESCE(CAST(json_extract(data_json, '$.stock') AS REAL), 0) - ?) <= 0.001");
+      params.push(Number(precondition.expectedStock));
+    }
+    if (collectionName === 'products' && precondition?.expectedUpdatedAt !== undefined) {
+      where.push("(json_extract(data_json, '$.updatedAt') IS NULL OR CAST(json_extract(data_json, '$.updatedAt') AS TEXT) = ?)");
+      params.push(String(precondition.expectedUpdatedAt));
+    }
+    if (collectionName === 'products' && precondition?.minStock !== undefined) {
+      where.push("COALESCE(CAST(json_extract(data_json, '$.stock') AS REAL), 0) >= ?");
+      params.push(Number(precondition.minStock));
+    }
+
+    const update: SQLiteBatchStatement = {
+      sql: `UPDATE ${table} SET ${assignments.join(', ')} WHERE ${where.join(' AND ')}`,
+      params,
+    };
+    if (!requireMatch) return [update];
+    return [
+      update,
+      {
+        sql: `INSERT INTO app_metadata (key_name, key_value)
+              SELECT ?, ? WHERE changes() = 0
+                AND (SELECT key_value FROM app_metadata WHERE key_name = ?) = ?`,
+        params: [actionKey, pendingValue, actionKey, pendingValue],
+      },
+    ];
+  }
+
+  async saveDoc(collectionName: string, id: string, data: Record<string, any>, syncStatus = 0): Promise<string | undefined> {
     await this.nativeReadyPromise;
     const ownerId = data.ownerId || getActiveOwnerId();
     const now = Date.now();
+    const localMutationVersion = syncStatus === 0 ? uuidv4() : undefined;
     const record: Record<string, any> = {
       ...data,
+      ...(localMutationVersion ? { __localMutationVersion: localMutationVersion } : {}),
       id,
       collection: collectionName,
       composite_key: `${collectionName}:${id}`,
@@ -312,6 +568,173 @@ class LocalDatabase {
     if (ownerId && ownerId === getActiveOwnerId()) {
       ramStore.setDocument(collectionName, id, record);
     }
+    return localMutationVersion;
+  }
+
+  async applyAtomicBatch(
+    operations: LocalAtomicOperation[],
+    idempotencyKey: string,
+  ): Promise<Record<string, string>> {
+    await this.nativeReadyPromise;
+    if (!nativeSqlite.isAvailable()) {
+      throw new Error('Không thể ghi giao dịch kho nguyên tử: SQLite native không khả dụng.');
+    }
+
+    const ownerId = getActiveOwnerId();
+    if (!ownerId) throw new Error('Không xác định được chủ cửa hàng cho giao dịch kho.');
+    const payloadHash = await hashAtomicOperations(operations);
+    const actionKey = `${ownerId}:batch:${idempotencyKey}`;
+    const token = uuidv4();
+    const pendingValue = `pending:${payloadHash}:${token}`;
+    const versionMapKey = `${actionKey}:versions`;
+    const existing = await nativeSqlite.query<{ key_value: string }>(
+      'SELECT key_value FROM app_metadata WHERE key_name IN (?, ?) ORDER BY key_name',
+      [actionKey, versionMapKey],
+    );
+    const committedEntry = existing.find((item) => item.key_value?.startsWith('committed:'));
+    if (committedEntry) {
+      if (
+        committedEntry.key_value !== `committed:${payloadHash}` &&
+        !committedEntry.key_value.startsWith(`committed:${payloadHash}:`)
+      ) {
+        throw new Error('IDEMPOTENCY_CONFLICT: Khóa giao dịch đã được dùng với payload khác hoặc phiên bản cũ không có hash.');
+      }
+      const savedVersions = existing.find((item) => item !== committedEntry)?.key_value;
+      if (!savedVersions) throw new Error('Không tìm thấy phiên bản của giao dịch SQLite đã hoàn tất.');
+      try {
+        return JSON.parse(savedVersions) as Record<string, string>;
+      } catch {
+        throw new Error('Không thể xác thực phiên bản của giao dịch SQLite đã hoàn tất.');
+      }
+    }
+
+    const versionsByDocument: Record<string, string> = {};
+    for (const operation of operations) {
+      versionsByDocument[`${operation.collection}:${operation.id}`] ||= uuidv4();
+    }
+    const committedValue = `committed:${payloadHash}:${token}`;
+    const statements: SQLiteBatchStatement[] = [
+      {
+        sql: 'INSERT OR IGNORE INTO app_metadata (key_name, key_value) VALUES (?, ?)',
+        params: [actionKey, pendingValue],
+      },
+    ];
+
+    for (const operation of operations) {
+      if (!operation.collection || !operation.id) {
+        throw new Error('Giao dịch kho chứa thao tác thiếu collection hoặc ID.');
+      }
+
+      if (operation.type === 'create') {
+        const record = {
+          ...(operation.data || {}),
+          id: operation.id,
+          ownerId: operation.data?.ownerId || ownerId,
+          collection: operation.collection,
+          composite_key: `${operation.collection}:${operation.id}`,
+          sync_status: 0,
+          __localMutationVersion: versionsByDocument[`${operation.collection}:${operation.id}`],
+          updated_at: operation.data?.updatedAt || operation.data?.updated_at || operation.data?.createdAt || Date.now(),
+        };
+        const upsert = this.createNativeUpsert(operation.collection, record, record.ownerId);
+        const conditionalInsert = upsert.sql.replace(
+          /\bVALUES\s*\(([^)]*)\)\s*$/i,
+          (_match, placeholders: string) =>
+            `SELECT ${placeholders} WHERE (SELECT key_value FROM app_metadata WHERE key_name = ?) = ?`,
+        );
+        if (conditionalInsert === upsert.sql) throw new Error('Không thể tạo batch SQLite có điều kiện.');
+        statements.push({
+          sql: conditionalInsert,
+          params: [...(upsert.params || []), actionKey, pendingValue],
+        });
+      } else if (operation.type === 'update') {
+        statements.push(...this.createNativeUpdate(
+          operation.collection,
+          operation.id,
+          operation.data || {},
+          ownerId,
+          actionKey,
+          pendingValue,
+          operation.precondition,
+          true,
+          versionsByDocument[`${operation.collection}:${operation.id}`],
+        ));
+      } else {
+        statements.push(...this.createNativeUpdate(
+          operation.collection,
+          operation.id,
+          { is_deleted: 1, deleted: true, updated_at: Date.now() },
+          ownerId,
+          actionKey,
+          pendingValue,
+          undefined,
+          false,
+          versionsByDocument[`${operation.collection}:${operation.id}`],
+        ));
+      }
+    }
+
+    statements.push({
+      sql: `INSERT OR IGNORE INTO app_metadata (key_name, key_value)
+            SELECT ?, ? WHERE (SELECT key_value FROM app_metadata WHERE key_name = ?) = ?`,
+      params: [versionMapKey, JSON.stringify(versionsByDocument), actionKey, pendingValue],
+    });
+    statements.push({
+      sql: 'UPDATE app_metadata SET key_value = ? WHERE key_name = ? AND key_value = ?',
+      params: [committedValue, actionKey, pendingValue],
+    });
+
+    await nativeSqlite.batch(statements);
+    const commitState = await nativeSqlite.query<{ key_name: string; key_value: string }>(
+      'SELECT key_name, key_value FROM app_metadata WHERE key_name IN (?, ?)',
+      [actionKey, versionMapKey],
+    );
+    const committedAction = commitState.find((item) => item.key_name === actionKey)?.key_value;
+    if (
+      committedAction !== `committed:${payloadHash}` &&
+      !committedAction?.startsWith(`committed:${payloadHash}:`)
+    ) {
+      if (committedAction?.startsWith('committed:')) {
+        throw new Error('IDEMPOTENCY_CONFLICT: Khóa giao dịch đã được dùng với payload khác.');
+      }
+      throw new Error('Giao dịch SQLite chưa được đánh dấu hoàn tất.');
+    }
+    const committedVersions = commitState.find((item) => item.key_name === versionMapKey)?.key_value;
+    if (!committedVersions) throw new Error('Không tìm thấy phiên bản của giao dịch SQLite đã hoàn tất.');
+    let resultVersions: Record<string, string>;
+    try {
+      resultVersions = JSON.parse(committedVersions) as Record<string, string>;
+    } catch {
+      throw new Error('Không thể xác thực phiên bản của giao dịch SQLite đã hoàn tất.');
+    }
+
+    const affected = new Map<string, Set<string>>();
+    for (const operation of operations) {
+      const ids = affected.get(operation.collection) || new Set<string>();
+      ids.add(operation.id);
+      affected.set(operation.collection, ids);
+    }
+    for (const [collectionName, ids] of affected) {
+      for (const id of ids) {
+        const isCore = ['customers', 'products', 'orders', 'order_items'].includes(collectionName);
+        const table = isCore ? collectionName : 'generic_documents';
+        const keyColumn = isCore ? 'id' : 'composite_key';
+        const keyValue = isCore ? id : `${collectionName}:${id}`;
+        const rows = await nativeSqlite.query(
+          `SELECT ${getNativeRecordColumns(collectionName)} FROM ${table} WHERE ${keyColumn} = ? AND ownerId = ? LIMIT 1`,
+          [keyValue, ownerId],
+        );
+        if (rows[0] && ownerId === getActiveOwnerId()) {
+          ramStore.setDocument(collectionName, id, parseSqliteRow(rows[0]));
+        }
+      }
+      if (ownerId === getActiveOwnerId() && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('collection_changed', {
+          detail: { collection: collectionName, source: 'local', ownerId },
+        }));
+      }
+    }
+    return resultVersions;
   }
 
   async getDoc(collectionName: string, id: string): Promise<any | null> {
@@ -396,7 +819,7 @@ class LocalDatabase {
           );
         }
 
-        const parsed = rows.map(parseSqliteRow);
+        const parsed = rows.map((row) => parseSqliteRow(row));
         const filtered = parsed.filter(r => r.ownerId === ownerId);
         if (filtered.length > 0) {
           if (getActiveOwnerId() === ownerId) ramStore.loadDocuments(collectionName, filtered, true);
@@ -454,7 +877,7 @@ class LocalDatabase {
             [ownerId, ...batch],
           ));
         }
-        return rows.map(parseSqliteRow).filter((row) => row.ownerId === ownerId);
+        return rows.map((row) => parseSqliteRow(row)).filter((row) => row.ownerId === ownerId);
       } catch (error) {
         console.warn('[LocalDatabase] Unable to read dashboard order items from native SQLite; trying IndexedDB:', error);
       }
@@ -511,6 +934,66 @@ class LocalDatabase {
         // ignore
       }
     }
+  }
+
+  private async deleteDocIfUnchanged(
+    collectionName: string,
+    id: string,
+    ownerId: string,
+    guard: RemoteMergeGuard,
+  ): Promise<boolean> {
+    const isCoreCollection = ['customers', 'products', 'orders', 'order_items'].includes(collectionName);
+    const storeName = isCoreCollection ? collectionName : 'generic_documents';
+    const key = isCoreCollection ? id : `${collectionName}:${id}`;
+    const ramToken = ramStore.getDocumentToken(collectionName, id);
+    let deletedFromNative = false;
+    let deletedFromIndexedDb = false;
+
+    if (nativeSqlite.isAvailable()) {
+      const deleteStatement = isCoreCollection
+        ? `DELETE FROM ${collectionName}
+           WHERE id = ? AND ownerId = ? AND sync_status = ?
+             AND json_extract(data_json, '$.__localMutationVersion') IS ?`
+        : `DELETE FROM generic_documents
+           WHERE composite_key = ? AND ownerId = ? AND sync_status = ?
+             AND json_extract(data_json, '$.__localMutationVersion') IS ?`;
+      const result = await nativeSqlite.execute(deleteStatement, [
+        key,
+        ownerId,
+        guard.syncStatus,
+        guard.localMutationVersion,
+      ]);
+      deletedFromNative = result.rowsAffected > 0;
+      if (!deletedFromNative) return false;
+    }
+
+    if (!nativeSqlite.isAvailable() || !isWindowsNativeApp()) {
+      const db = await this.init();
+      const tx = db.transaction(storeName as any, 'readwrite');
+      const store = tx.objectStore(storeName as any);
+      const existing = await store.get(key);
+      const collectionMatches = isCoreCollection || existing?.collection === collectionName;
+      if (
+        collectionMatches &&
+        existing?.ownerId === ownerId &&
+        Number(existing.sync_status) === guard.syncStatus &&
+        (existing.__localMutationVersion ?? null) === guard.localMutationVersion
+      ) {
+        await store.delete(key);
+        deletedFromIndexedDb = true;
+      }
+      await tx.done;
+    }
+
+    if (!deletedFromNative && !deletedFromIndexedDb) return false;
+
+    if (
+      ramStore.isDocumentTokenCurrent(collectionName, id, ramToken) &&
+      ramStore.getDocument(collectionName, id)?.ownerId === ownerId
+    ) {
+      ramStore.deleteDocument(collectionName, id, false);
+    }
+    return true;
   }
 
   // ─── Device & Metadata Management ─────────────────────────
@@ -722,7 +1205,7 @@ class LocalDatabase {
     if (nativeSqlite.isAvailable()) {
       try {
         const rows = await nativeSqlite.query('SELECT * FROM order_items WHERE order_id = ?', [id]);
-        items = rows.map(parseSqliteRow);
+        items = rows.map((row) => parseSqliteRow(row));
       } catch {
         // fallback below
       }
@@ -753,12 +1236,53 @@ class LocalDatabase {
       };
       await this.saveDoc('orders', orderId, updated, 0);
       if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection: 'orders' } }));
+        window.dispatchEvent(new CustomEvent('collection_changed', {
+          detail: { collection: 'orders', source: 'local', ownerId: updated.ownerId },
+        }));
       }
     }
   }
 
   // ─── Sync Engine Helpers ───────────────────────────────────
+
+  private async ensureUnsyncedRowsHaveVersions(ownerId: string): Promise<void> {
+    const tables = ['customers', 'products', 'orders', 'order_items'];
+    const statements: SQLiteBatchStatement[] = [];
+    for (const table of tables) {
+      const rows = await nativeSqlite.query<{ id: string }>(
+        `SELECT id FROM ${table}
+         WHERE sync_status = 0 AND ownerId = ?
+           AND json_extract(data_json, '$.__localMutationVersion') IS NULL`,
+        [ownerId],
+      );
+      for (const row of rows) {
+        statements.push({
+          sql: `UPDATE ${table}
+                SET data_json = json_set(COALESCE(data_json, '{}'), '$.__localMutationVersion', json(?))
+                WHERE id = ? AND ownerId = ? AND sync_status = 0
+                  AND json_extract(data_json, '$.__localMutationVersion') IS NULL`,
+          params: [JSON.stringify(uuidv4()), row.id, ownerId],
+        });
+      }
+    }
+
+    const genericRows = await nativeSqlite.query<{ composite_key: string }>(
+      `SELECT composite_key FROM generic_documents
+       WHERE sync_status = 0 AND ownerId = ?
+         AND json_extract(data_json, '$.__localMutationVersion') IS NULL`,
+      [ownerId],
+    );
+    for (const row of genericRows) {
+      statements.push({
+        sql: `UPDATE generic_documents
+              SET data_json = json_set(COALESCE(data_json, '{}'), '$.__localMutationVersion', json(?))
+              WHERE composite_key = ? AND ownerId = ? AND sync_status = 0
+                AND json_extract(data_json, '$.__localMutationVersion') IS NULL`,
+        params: [JSON.stringify(uuidv4()), row.composite_key, ownerId],
+      });
+    }
+    if (statements.length > 0) await nativeSqlite.batch(statements);
+  }
 
   async getUnsyncedPayload(ownerId = getActiveOwnerId()): Promise<SyncPayload> {
     await this.nativeReadyPromise;
@@ -766,6 +1290,7 @@ class LocalDatabase {
 
     if (nativeSqlite.isAvailable()) {
       try {
+        await this.ensureUnsyncedRowsHaveVersions(ownerId);
         const [cRows, pRows, oRows, oiRows, gRows] = await Promise.all([
           nativeSqlite.query('SELECT data_json, ownerId, sync_status, updated_at, is_deleted FROM customers WHERE sync_status = 0 AND ownerId = ?', [ownerId]),
           nativeSqlite.query('SELECT data_json, ownerId, sync_status, updated_at, is_deleted FROM products WHERE sync_status = 0 AND ownerId = ?', [ownerId]),
@@ -774,14 +1299,14 @@ class LocalDatabase {
           nativeSqlite.query('SELECT data_json, ownerId, sync_status, updated_at FROM generic_documents WHERE sync_status = 0 AND ownerId = ?', [ownerId]),
         ]);
 
-        const customers = cRows.map(parseSqliteRow).filter(c => c.ownerId === ownerId);
-        const products = pRows.map(parseSqliteRow).filter(p => p.ownerId === ownerId);
-        const orders = oRows.map(parseSqliteRow).filter(o => o.ownerId === ownerId);
-        const order_items = oiRows.map(parseSqliteRow).filter(i => i.ownerId === ownerId);
+        const customers = cRows.map((row) => parseSqliteRow(row, true)).filter(c => c.ownerId === ownerId);
+        const products = pRows.map((row) => parseSqliteRow(row, true)).filter(p => p.ownerId === ownerId);
+        const orders = oRows.map((row) => parseSqliteRow(row, true)).filter(o => o.ownerId === ownerId);
+        const order_items = oiRows.map((row) => parseSqliteRow(row, true)).filter(i => i.ownerId === ownerId);
 
         const payload: SyncPayload = { customers, products, orders, order_items };
 
-        const generic = gRows.map(parseSqliteRow).filter(g => g.ownerId === ownerId);
+        const generic = gRows.map((row) => parseSqliteRow(row, true)).filter(g => g.ownerId === ownerId);
         for (const item of generic) {
           const col = item.collection || 'generic';
           if (!payload[col]) payload[col] = [];
@@ -854,9 +1379,17 @@ class LocalDatabase {
     );
   }
 
-  async markAsSynced(table: string, ids: string[], ownerId = getActiveOwnerId()): Promise<void> {
+  async markAsSynced(
+    table: string,
+    ids: string[],
+    ownerId = getActiveOwnerId(),
+    expectedLocalVersionById?: Record<string, unknown>,
+  ): Promise<void> {
     await this.nativeReadyPromise;
     if (!ownerId || !ids || ids.length === 0) return;
+    if (!expectedLocalVersionById || ids.some((id) => !expectedLocalVersionById[id])) {
+      throw new Error('Không thể xác nhận đồng bộ nếu thiếu phiên bản mutation local đã gửi.');
+    }
 
     let nativePersisted = false;
     if (nativeSqlite.isAvailable()) {
@@ -864,16 +1397,22 @@ class LocalDatabase {
         const stmts: SQLiteBatchStatement[] = [];
         if (['customers', 'products', 'orders', 'order_items'].includes(table)) {
           for (const id of ids) {
+            const expectedVersion = expectedLocalVersionById[id];
             stmts.push({
-              sql: `UPDATE ${table} SET sync_status = 1 WHERE id = ? AND ownerId = ?`,
-              params: [id, ownerId],
+              sql: `UPDATE ${table} SET sync_status = 1
+                    WHERE id = ? AND ownerId = ? AND sync_status = 0
+                      AND json_extract(data_json, '$.__localMutationVersion') = ?`,
+              params: [id, ownerId, expectedVersion],
             });
           }
         } else {
           for (const id of ids) {
+            const expectedVersion = expectedLocalVersionById[id];
             stmts.push({
-              sql: 'UPDATE generic_documents SET sync_status = 1 WHERE composite_key = ? AND ownerId = ?',
-              params: [`${table}:${id}`, ownerId],
+              sql: `UPDATE generic_documents SET sync_status = 1
+                    WHERE composite_key = ? AND ownerId = ? AND sync_status = 0
+                      AND json_extract(data_json, '$.__localMutationVersion') = ?`,
+              params: [`${table}:${id}`, ownerId, expectedVersion],
             });
           }
         }
@@ -895,7 +1434,10 @@ class LocalDatabase {
           const store = tx.objectStore(table as any);
           for (const id of ids) {
             const item = await store.get(id);
-            if (item?.ownerId === ownerId) {
+            if (
+              item?.ownerId === ownerId &&
+              item.__localMutationVersion === expectedLocalVersionById[id]
+            ) {
               item.sync_status = 1;
               await store.put(item);
             }
@@ -907,7 +1449,10 @@ class LocalDatabase {
           for (const id of ids) {
             const key = `${table}:${id}`;
             const item = await store.get(key);
-            if (item?.ownerId === ownerId) {
+            if (
+              item?.ownerId === ownerId &&
+              item.__localMutationVersion === expectedLocalVersionById[id]
+            ) {
               item.sync_status = 1;
               await store.put(item);
             }
@@ -920,7 +1465,11 @@ class LocalDatabase {
     }
   }
 
-  async upsertRemoteChanges(changes: Record<string, any[]>, ownerId = getActiveOwnerId()): Promise<void> {
+  async upsertRemoteChanges(
+    changes: Record<string, any[]>,
+    ownerId = getActiveOwnerId(),
+    mergeGuards: RemoteMergeGuards = {},
+  ): Promise<void> {
     if (!ownerId) return;
     await this.nativeReadyPromise;
 
@@ -942,14 +1491,36 @@ class LocalDatabase {
       for (let offset = 0; offset < records.length; offset += 150) {
         const chunk = records.slice(offset, offset + 150);
         let nativePersisted = false;
+        let effectiveChunk = chunk;
         if (nativeSqlite.isAvailable()) {
           try {
-            const statements = chunk.map((record) => this.createNativeUpsert(table, record, ownerId));
+            const statements = chunk.map((record) => this.createRemoteNativeUpsert(
+              table,
+              record,
+              ownerId,
+              mergeGuards[table]?.[record.id],
+            ));
             await nativeSqlite.batch(statements);
             nativePersisted = true;
+            const persisted: any[] = [];
+            for (const record of chunk) {
+              const isCore = ['customers', 'products', 'orders', 'order_items'].includes(table);
+              const nativeTable = isCore ? table : 'generic_documents';
+              const keyColumn = isCore ? 'id' : 'composite_key';
+              const keyValue = isCore ? record.id : `${table}:${record.id}`;
+              const rows = await nativeSqlite.query(
+                `SELECT ${getNativeRecordColumns(table)} FROM ${nativeTable} WHERE ${keyColumn} = ? AND ownerId = ? LIMIT 1`,
+                [keyValue, ownerId],
+              );
+              if (!Array.isArray(rows) || !rows[0]) {
+                throw new Error(`Không thể xác nhận dữ liệu SQLite đã lưu cho ${table}:${record.id}.`);
+              }
+              persisted.push(parseSqliteRow(rows[0]));
+            }
+            effectiveChunk = persisted;
           } catch (error) {
             console.error(`[LocalDatabase] Unable to batch-save remote ${table} changes:`, error);
-            if (isWindowsNativeApp()) throw error;
+            throw error;
           }
         }
 
@@ -960,16 +1531,30 @@ class LocalDatabase {
             : 'generic_documents';
           const tx = db.transaction(storeName as any, 'readwrite');
           const store = tx.objectStore(storeName as any);
-          for (const record of chunk) {
-            await store.put(record);
+          for (const record of effectiveChunk) {
+            const key = storeName === 'generic_documents' ? record.composite_key : record.id;
+            const existing = await store.get(key);
+            const guard = mergeGuards[table]?.[record.id];
+            if (
+              !existing ||
+              (
+                guard?.syncStatus === 1 &&
+                Number(existing.sync_status) === guard.syncStatus &&
+                (existing.__localMutationVersion ?? null) === guard.localMutationVersion
+              )
+            ) {
+              await store.put(record);
+            }
           }
           await tx.done;
         }
 
         if (getActiveOwnerId() === ownerId) {
-          ramStore.loadDocuments(table, chunk, false);
+          ramStore.loadDocuments(table, effectiveChunk, false);
           if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection: table } }));
+            window.dispatchEvent(new CustomEvent('collection_changed', {
+              detail: { collection: table, source: 'sync', ownerId },
+            }));
           }
         }
         if (offset + chunk.length < records.length) {
@@ -983,11 +1568,17 @@ class LocalDatabase {
    * Apply deletions received from VPS server
    * Xóa triệt để các tài liệu đã bị xóa trên Web / VPS khỏi Native SQLite, IndexedDB và RAM!
    */
-  async applyRemoteDeletions(deletions: Record<string, string[]>, ownerId = getActiveOwnerId()): Promise<number> {
+  async applyRemoteDeletions(
+    deletions: Record<string, string[]>,
+    ownerId = getActiveOwnerId(),
+    mergeGuards: RemoteMergeGuards = {},
+  ): Promise<number> {
     await this.nativeReadyPromise;
     if (!ownerId || ownerId !== getActiveOwnerId()) return 0;
     let deletedCount = 0;
     const affectedTables = new Set<string>();
+    const currentGuards = await this.captureRemoteMergeGuards(Object.keys(deletions), ownerId);
+    const hasSnapshotGuards = Object.keys(mergeGuards).length > 0;
 
     for (const [table, ids] of Object.entries(deletions)) {
       if (!Array.isArray(ids) || ids.length === 0) continue;
@@ -995,17 +1586,28 @@ class LocalDatabase {
 
       for (const id of ids) {
         if (!id) continue;
-        const existing = await this.getDoc(table, id);
-        if (existing?.ownerId !== ownerId) continue;
-        await this.removeDoc(table, id, false);
-        ramStore.deleteDocument(table, id, false);
-        deletedCount++;
+        const requestGuard = mergeGuards[table]?.[String(id)];
+        if (hasSnapshotGuards) {
+          const currentGuard = currentGuards[table]?.[String(id)];
+          if (
+            requestGuard?.syncStatus !== 1 ||
+            currentGuard?.syncStatus !== 1 ||
+            requestGuard.localMutationVersion !== currentGuard.localMutationVersion
+          ) continue;
+        }
+        const deleteGuard = requestGuard || currentGuards[table]?.[String(id)];
+        if (
+          deleteGuard &&
+          await this.deleteDocIfUnchanged(table, id, ownerId, deleteGuard)
+        ) deletedCount++;
       }
     }
 
     if (affectedTables.size > 0 && typeof window !== 'undefined') {
       affectedTables.forEach(table => {
-        window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection: table } }));
+        window.dispatchEvent(new CustomEvent('collection_changed', {
+          detail: { collection: table, source: 'sync', ownerId },
+        }));
       });
     }
 
@@ -1016,7 +1618,12 @@ class LocalDatabase {
    * Reconcile full sync: Remove local records that no longer exist on VPS server
    * Đảm bảo mọi bản ghi đã xóa trên Web/thiết bị khác biến mất 100% trong lần Full Sync!
    */
-  async reconcileFullSync(table: string, remoteIds: Set<string>, ownerId?: string | null): Promise<number> {
+  async reconcileFullSync(
+    table: string,
+    remoteIds: Set<string>,
+    ownerId?: string | null,
+    mergeGuards: RemoteMergeGuards = {},
+  ): Promise<number> {
     await this.nativeReadyPromise;
     let removed = 0;
     const activeOwnerId = ownerId || getActiveOwnerId();
@@ -1026,9 +1633,16 @@ class LocalDatabase {
       if (nativeSqlite.isAvailable()) {
         try {
           if (['customers', 'products', 'orders', 'order_items'].includes(table)) {
-            localRows = await nativeSqlite.query(`SELECT id, ownerId, sync_status FROM ${table}`);
+            const rows = await nativeSqlite.query(
+              `SELECT id, ownerId, sync_status, data_json FROM ${table}`,
+            );
+            localRows = rows.map((row) => parseSqliteRow(row, true));
           } else {
-            localRows = await nativeSqlite.query(`SELECT id, ownerId, sync_status FROM generic_documents WHERE collection = ?`, [table]);
+            const rows = await nativeSqlite.query(
+              'SELECT id, ownerId, sync_status, data_json FROM generic_documents WHERE collection = ?',
+              [table],
+            );
+            localRows = rows.map((row) => parseSqliteRow(row, true));
           }
         } catch (err) {
           console.warn(`[LocalDatabase] Error querying ${table} for reconcile:`, err);
@@ -1051,15 +1665,29 @@ class LocalDatabase {
         if (!r || !r.id) continue;
         if (!activeOwnerId || r.ownerId !== activeOwnerId) continue;
         // Đã đồng bộ với máy chủ (sync_status === 1) nhưng không còn trên server -> đã bị xóa!
-        if (r.sync_status === 1 && !remoteIds.has(r.id)) {
-          await this.removeDoc(table, r.id, false);
-          ramStore.deleteDocument(table, r.id, false);
-          removed++;
+        const hasSnapshotGuard = Object.prototype.hasOwnProperty.call(mergeGuards, table);
+        const guard = mergeGuards[table]?.[String(r.id)];
+        const unchangedSincePullStarted = hasSnapshotGuard
+          ? Boolean(guard) &&
+            guard!.syncStatus === 1 &&
+            Number(r.sync_status) === guard.syncStatus &&
+            (r.__localMutationVersion ?? null) === guard.localMutationVersion
+          : Number(r.sync_status) === 1;
+        if (unchangedSincePullStarted && !remoteIds.has(r.id)) {
+          const deleteGuard = guard || {
+            syncStatus: Number(r.sync_status),
+            localMutationVersion: r.__localMutationVersion ?? null,
+          };
+          if (await this.deleteDocIfUnchanged(table, String(r.id), activeOwnerId, deleteGuard)) {
+            removed++;
+          }
         }
       }
 
       if (removed > 0 && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection: table } }));
+        window.dispatchEvent(new CustomEvent('collection_changed', {
+          detail: { collection: table, source: 'sync', ownerId: activeOwnerId },
+        }));
       }
     } catch (err) {
       console.warn(`[LocalDatabase] Error reconciling full sync for ${table}:`, err);
@@ -1122,7 +1750,7 @@ class LocalDatabase {
     if (nativeSqlite.isAvailable()) {
       try {
         const rows = await nativeSqlite.query('SELECT * FROM generic_documents WHERE ownerId = ?', [ownerId]);
-        const parsed = rows.map(parseSqliteRow);
+        const parsed = rows.map((row) => parseSqliteRow(row));
         const filtered = parsed.filter(r => r.ownerId === ownerId);
 
         const byCol: Record<string, any[]> = {};

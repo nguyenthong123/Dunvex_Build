@@ -6,6 +6,8 @@
 
 import { useState, useEffect, useCallback } from 'react';
 import { orderService, type WithId, type PaginatedResult } from '../services/dataAccess';
+import { getSQLiteSessionGeneration } from '../services/sqliteSession';
+import { useSQLiteSessionGeneration } from './useSQLiteSessionGeneration';
 
 interface UseOrdersOptions {
   ownerId: string;
@@ -31,8 +33,11 @@ export function useOrders({
   const [totalPages, setTotalPages] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
+  const sessionGeneration = useSQLiteSessionGeneration();
+  const paginatedSessionGeneration = isPaginated ? sessionGeneration : 0;
 
   useEffect(() => {
+    let active = true;
     if (!ownerId || !enabled) {
       setOrders([]);
       setLoading(false);
@@ -42,16 +47,21 @@ export function useOrders({
     setLoading(true);
 
     if (isPaginated) {
+      const requestGeneration = paginatedSessionGeneration;
+      const isCurrent = () =>
+        active && getSQLiteSessionGeneration() === requestGeneration;
       // 1. Fetch data initially
       const fetchData = async () => {
         try {
           const res = await orderService.getOrdersPaginated(ownerId, page, pageSize, searchKeyword);
+          if (!isCurrent()) return;
           setOrders(res.items);
           setTotalItems(res.totalItems);
           setTotalPages(res.totalPages);
           setLoading(false);
           setError(null);
         } catch (err) {
+          if (!isCurrent()) return;
           console.error('useOrders paginated error:', err);
           setError(err as Error);
           setLoading(false);
@@ -69,6 +79,7 @@ export function useOrders({
       window.addEventListener('collection_changed', handleGlobalChange);
 
       return () => {
+        active = false;
         window.removeEventListener('collection_changed', handleGlobalChange);
       };
     } else {
@@ -89,10 +100,20 @@ export function useOrders({
       );
 
       return () => {
+        active = false;
         unsubscribe();
       };
     }
-  }, [ownerId, enabled, maxResults, isPaginated, page, pageSize, searchKeyword]);
+  }, [
+    ownerId,
+    enabled,
+    maxResults,
+    isPaginated,
+    page,
+    pageSize,
+    searchKeyword,
+    paginatedSessionGeneration,
+  ]);
   return {
     orders,
     totalItems,

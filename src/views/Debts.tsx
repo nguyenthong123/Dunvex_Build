@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { auth, refreshCollection } from '../services/firebase';
+import { PendingActionRecoveryBanner } from '../components/shared/PendingActionRecoveryBanner';
 import { useOrders } from '../hooks/useOrders';
 import { usePayments } from '../hooks/usePayments';
 import { useCustomers } from '../hooks/useCustomers';
@@ -21,7 +22,7 @@ import { useDebtCalculations } from '../hooks/useDebtCalculations';
 import { useDebtFilters } from '../hooks/useDebtFilters';
 import { useDebtPayments } from '../hooks/useDebtPayments';
 import { useDebtStatement } from '../hooks/useDebtStatement';
-import { saveWorkbookToFile } from '../utils/excelExport';
+import { saveWorkbookToFile, formatCustomerDebtSummaryRowsForExcel, CUSTOMER_DEBT_SUMMARY_EXCEL_HEADERS, buildWorksheetWithHeaders } from '../utils/excelExport';
 import { copyOrShareImage } from '../utils/imageSharing';
 import { isNativeApp } from '../utils/platform';
 
@@ -537,6 +538,18 @@ const Debts: React.FC = () => {
 					</div>
 				</div>
 			</header>
+			<div className="px-4 md:px-8 pt-3">
+				<PendingActionRecoveryBanner
+					scopePrefixes={['payment_create', 'payment_edit:', 'payment_delete:']}
+					title="Phiếu thu đang chờ xác nhận từ phiên trước"
+					showToast={showToast}
+					onRecovered={() => {
+						refreshCollection('payments');
+						refreshCollection('customers');
+						refreshCollection('debts');
+					}}
+				/>
+			</div>
 
 			{/* Content Area */}
 			<div className="flex-1 p-4 md:p-8 print:hidden">
@@ -807,21 +820,10 @@ const Debts: React.FC = () => {
 											try {
 												showToast("Đang chuẩn bị file Excel công nợ...", "info");
 												const XLSX = await import('xlsx');
-												const dataToExport = aggregatedData.map((r, idx) => ({
-													'STT': idx + 1,
-													'Mã KH': r.id ? r.id.slice(0, 8).toUpperCase() : '',
-													'Tên đối tác': r.name || '',
-													'Tên cơ sở': (r as any).businessName || '',
-													'Số điện thoại': r.phone || '',
-													'Tổng mua (đ)': Number(r.totalOrdersAmount || 0),
-													'Đã thanh toán (đ)': Number(r.totalPaymentsAmount || 0),
-													'Dư nợ hiện tại (đ)': Number(r.currentDebt || 0),
-													'Hạn mức nợ (đ)': Number(r.creditLimit || 0),
-													'Giao dịch gần nhất': r.lastTxDate || ''
-												}));
-												const ws = XLSX.utils.json_to_sheet(dataToExport);
+												const dataToExport = formatCustomerDebtSummaryRowsForExcel(aggregatedData);
+												const ws = buildWorksheetWithHeaders(XLSX, dataToExport, CUSTOMER_DEBT_SUMMARY_EXCEL_HEADERS);
 												const wb = XLSX.utils.book_new();
-												XLSX.utils.book_append_sheet(wb, ws, "Cong_No");
+												XLSX.utils.book_append_sheet(wb, ws, "Dư nợ khách");
 												const fileName = `Bang_Cong_No_${new Date().toISOString().slice(0, 10)}.xlsx`;
 												const savedLoc = await saveWorkbookToFile(wb, fileName);
 												showToast(`Đã xuất ${dataToExport.length} khách hàng công nợ (${savedLoc})!`, "success");

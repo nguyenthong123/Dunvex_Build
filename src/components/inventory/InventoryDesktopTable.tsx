@@ -20,7 +20,7 @@ interface InventoryDesktopTableProps {
 	copyToClipboard: (text: string, label: string) => void;
 	expandedSkus: Set<string>;
 	setExpandedSkus: React.Dispatch<React.SetStateAction<Set<string>>>;
-	getProductInventoryStats: (id: string) => { import: number; export: number };
+	getProductInventoryStats: (id: string) => { import: number | null; export: number | null };
 	sortBy?: string;
 	onSort?: (column: 'name' | 'stock') => void;
 }
@@ -214,11 +214,11 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 										</span>
 									</div>
 								</th>
-								<th className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-center" title="Tổng số lượng nhập từ các biến động kho gần nhất">
-									Nhập gần đây
+								<th className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-center" title="Tổng nhập trong kỳ báo cáo, tính riêng theo productId và đơn vị">
+									Nhập kỳ
 								</th>
-								<th className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-center" title="Tổng số lượng xuất từ các biến động kho gần đây">
-									Xuất gần đây
+								<th className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-center" title="Tổng xuất trong kỳ báo cáo, tính riêng theo productId và đơn vị">
+									Xuất kỳ
 								</th>
 								<th 
 									className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-center cursor-pointer select-none hover:text-blue-600 transition-colors"

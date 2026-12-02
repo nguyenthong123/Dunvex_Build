@@ -10,6 +10,8 @@ import { customerRebateService } from '../services/dataAccess';
 import { useProducts } from './useProducts';
 import { useCustomers } from './useCustomers';
 import { sendTelegramNotification, notifyOrderEvent } from '../utils/telegramNotify';
+import { beginOrReuseAction, classifyBatchError, clearPendingAction, getStableActionDocId } from '../services/actionIdempotency';
+import { buildOrderReturnMovement, resolveInventoryStockProduct, resolveOrderRollbackTargets } from '../services/inventoryMovementService';
 
 interface UseOrderFormParams {
 	owner: any;
@@ -50,6 +52,7 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 
 	// ── Submission Guard Ref (tránh bấm trùng / lưu lặp) ──
 	const isSubmittingRef = useRef(false);
+	const orderSubmitKeyRef = useRef<string | null>(null);
 
 	// ── Data Hooks (products, customers) ──
 	const { products: hookProducts } = useProducts({ ownerId: owner.ownerId, enabled: !owner.loading && !!owner.ownerId });
@@ -71,31 +74,17 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 		setCustomers(hookCustomers.filter(c => !c.approvalStatus || c.approvalStatus === 'approved'));
 	}, [hookCustomers]);
 
-	// ── SKU Stock Map (Tra cứu O(1) giải phóng CPU, không bị duyệt lặp O(N^2)) ──
-	const skuStockMap = useMemo(() => {
-		const map = new Map<string, number>();
-		products.forEach(p => {
-			if (!p.linkedProductId) {
-				const cleanSku = normalizeText(p.sku);
-				if (cleanSku) {
-					map.set(cleanSku, (map.get(cleanSku) || 0) + (Number(p.stock) || 0));
-				}
-			}
-		});
-		return map;
-	}, [products]);
-
 	const getEffectiveStock = (prod: any) => {
-		if (!prod) return 0;
-		if (prod.linkedProductId) {
-			const linked = products.find(p => p.id === prod.linkedProductId);
-			return linked?.stock || 0;
+		if (!prod) return null;
+		try {
+			const stockSource = resolveInventoryStockProduct(prod, products);
+			const stock = Number(stockSource.stock);
+			if (Number.isFinite(stock)) return stock;
+			throw new Error(`Tồn kho của "${stockSource.name || prod.name || 'sản phẩm'}" không hợp lệ.`);
+		} catch (error: any) {
+			showToastRef.current(error?.message || 'Không thể xác định kho liên kết của sản phẩm.', 'error');
+			return null;
 		}
-		const cleanSku = normalizeText(prod.sku);
-		if (cleanSku && skuStockMap.has(cleanSku)) {
-			return skuStockMap.get(cleanSku) || 0;
-		}
-		return Number(prod.stock) || 0;
 	};
 
 	// ── Form State ──
@@ -624,20 +613,22 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 					const rawCat = p.category || data.order_category || '';
 					const catQuery = rawCat ? normalizeSmart(rawCat) : '';
 
-					let foundProd = null;
+					let foundProd = p.productId || p.id
+						? products.find(prod => prod.id === (p.productId || p.id))
+						: null;
 
-					if (catQuery) {
+					if (!foundProd && prodQuery && catQuery) {
 						foundProd = products.find(prod => 
 							normalizeSmart(prod.name) === prodQuery && 
 							prod.category && normalizeSmart(prod.category).includes(catQuery)
 						);
 					}
 
-					if (!foundProd) {
+					if (!foundProd && prodQuery) {
 						foundProd = products.find(prod => normalizeSmart(prod.name) === prodQuery);
 					}
 
-					if (!foundProd && catQuery) {
+					if (!foundProd && prodQuery && catQuery) {
 						foundProd = products.find(prod => {
 							const prodNameNormalized = normalizeSmart(prod.name);
 							const isStrictWordMatch = prodWords.every(w => {
@@ -651,15 +642,14 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 							const nameMatch = prodNameNormalized === prodQuery ||
 											  prodNameNormalized.includes(prodQuery) || 
 											  prodQuery.includes(prodNameNormalized) ||
-											  isStrictWordMatch ||
-											  (prod.sku && normalizeSmart(prod.sku).includes(prodQuery));
+											  isStrictWordMatch;
 											  
 							if (!nameMatch) return false;
 							return prod.category && normalizeSmart(prod.category).includes(catQuery);
 						});
 					}
 
-					if (!foundProd) {
+					if (!foundProd && prodQuery) {
 						foundProd = products.find(prod => {
 							const prodNameNormalized = normalizeSmart(prod.name);
 							const isStrictWordMatch = prodWords.every(w => {
@@ -673,8 +663,7 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 							return prodNameNormalized === prodQuery ||
 								   prodNameNormalized.includes(prodQuery) || 
 								   prodQuery.includes(prodNameNormalized) ||
-								   isStrictWordMatch ||
-								   (prod.sku && normalizeSmart(prod.sku).includes(prodQuery));
+								   isStrictWordMatch;
 						});
 					}
 
@@ -912,24 +901,15 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 			products.forEach(p => virtualStock.set(p.id, Number(p.stock) || 0));
 
 			validItems.forEach(item => {
+				const itemRowId = item.rowId || crypto.randomUUID();
 				const itemQty = parseVNQty(item.qty);
 				let remainingQty = itemQty;
 
 				const sourceProduct = products.find(p => p.id === item.productId);
-				const cleanSku = normalizeText(sourceProduct?.sku);
-
-				let stockCandidates: any[] = [];
-				if (sourceProduct?.linkedProductId) {
-					const linked = products.find(p => p.id === sourceProduct.linkedProductId);
-					if (linked) stockCandidates = [linked];
-				} else if (cleanSku) {
-					stockCandidates = products
-						.filter(p => normalizeText(p.sku) === cleanSku && !p.linkedProductId)
-						.sort((a: any, b: any) => (a.createdAt?.seconds || 0) - (b.createdAt?.seconds || 0));
+				if (!sourceProduct) {
+					throw new Error(`Không tìm thấy sản phẩm kho (${item.productId}). Vui lòng chọn lại sản phẩm trước khi lưu đơn.`);
 				}
-				if (stockCandidates.length === 0 && sourceProduct) {
-					stockCandidates = [sourceProduct];
-				}
+				const stockCandidates = [resolveInventoryStockProduct(sourceProduct, products)];
 
 				const exactBuyPrice = item.buyPrice !== undefined && item.buyPrice !== null
 					? Number(item.buyPrice)
@@ -944,6 +924,7 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 					stockDeletions.push({
 						originProductId: item.productId,
 						productId: cand.id,
+						referenceLineId: `${itemRowId}:${cand.id}`,
 						qty: take,
 						productName: cand.name,
 						buyPrice: cand.priceImport || 0
@@ -958,6 +939,7 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 						stockDeletions.push({
 							originProductId: item.productId,
 							productId: mainCand.id,
+							referenceLineId: `${itemRowId}:${mainCand.id}:missing`,
 							qty: remainingQty,
 							productName: mainCand.name,
 							buyPrice: mainCand.priceImport || 0,
@@ -1063,9 +1045,32 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 				orderCode: originalOrder?.orderCode || undefined
 			};
 
+			const orderScope = editId ? `order_edit:${editId}` : 'order_create';
+			const orderAction = beginOrReuseAction(orderScope, {
+				editId: editId || null,
+				customerId: orderData.customerId || '',
+				orderStatus,
+				finalTotal,
+				items: processedItems.map((it: any) => ({ productId: it.productId, qty: it.qty, price: it.price })),
+			});
+
 			if (editId) {
+				const existingOrderLogsSnapshot = await getDocs(query(
+					collection(db, 'inventory_logs'),
+					where('ownerId', '==', owner.ownerId),
+					where('orderId', '==', editId),
+				));
+				const existingOrderLogs = existingOrderLogsSnapshot.docs.map((logDoc: any) => ({ id: logDoc.id, ...logDoc.data() }));
+				const hasOriginalExport = existingOrderLogs.some((log: any) => String(log?.type || '').toLowerCase() === 'out');
+				const existingOrderRollbackTargets = hasOriginalExport || originalOrder?.status === 'Đơn chốt'
+					? resolveOrderRollbackTargets(originalOrder, existingOrderLogs)
+					: [];
+
 				await runTransaction(db, async (transaction) => {
 					const productIds = new Set(stockDeletions.map((d: any) => d.productId));
+					existingOrderRollbackTargets.forEach((target) => {
+						if (target.productId) productIds.add(String(target.productId));
+					});
 					const freshProducts: Record<string, any> = {};
 					for (const pid of productIds) {
 						const prodSnap = await transaction.get(doc(db, 'products', pid));
@@ -1116,32 +1121,34 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 
 					transaction.update(doc(db, 'orders', editId), {
 						...orderData,
-						updatedAt: serverTimestamp()
+						updatedAt: orderAction.fixedTimestamp
 					});
 
 					if (customerChanged && oldTotal > 0 && oldCustExists) {
-						const oldDebtRef = doc(collection(db, 'debts'));
+						const oldDebtRef = doc(db, 'debts', getStableActionDocId(orderScope, orderAction, 'debt_old_cust'));
 						transaction.set(oldDebtRef, {
 							customerId: oldCustomerId,
 							customerName: originalOrder?.customerName || '',
-							type: 'payment',
+							type: 'adjustment',
+							adjustmentKind: 'order_customer_change',
 							amount: oldTotal,
+							signedAmount: -oldTotal,
 							orderId: editId,
-							note: `Chuyển nợ sang: ${orderData.customerName}`,
+							note: `Điều chỉnh giảm nợ (chuyển đơn sang ${orderData.customerName})`,
 							ownerId: owner.ownerId || '',
 							createdBy: auth.currentUser?.uid || '',
-							createdAt: serverTimestamp()
+							createdAt: orderAction.fixedTimestamp
 						});
 						transaction.update(doc(db, 'customers', oldCustomerId), {
 							debt: increment(-oldTotal),
 							totalDebt: increment(-oldTotal),
 							totalOrdersAmount: increment(-oldTotal),
-							updatedAt: serverTimestamp()
+							updatedAt: orderAction.fixedTimestamp
 						});
 					}
 					if (customerChanged) {
 						if (custExists && orderData.customerId && newTotal > 0) {
-							const debtRef = doc(collection(db, 'debts'));
+							const debtRef = doc(db, 'debts', getStableActionDocId(orderScope, orderAction, 'debt_new_cust'));
 							transaction.set(debtRef, {
 								customerId: orderData.customerId,
 								customerName: orderData.customerName,
@@ -1151,91 +1158,108 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 								note: `Đổi khách từ ${originalOrder?.customerName || '?'}`,
 								ownerId: owner.ownerId || '',
 								createdBy: auth.currentUser?.uid || '',
-								createdAt: serverTimestamp()
+								createdAt: orderAction.fixedTimestamp
 							});
 							transaction.update(doc(db, 'customers', orderData.customerId), {
 								debt: increment(newTotal),
 								totalDebt: increment(newTotal),
 								totalOrdersAmount: increment(newTotal),
-								updatedAt: serverTimestamp()
+								updatedAt: orderAction.fixedTimestamp
 							});
 						}
 					} else if (diffDebt !== 0) {
-						const debtRef = doc(collection(db, 'debts'));
+						const debtRef = doc(db, 'debts', getStableActionDocId(orderScope, orderAction, 'debt_diff'));
 						transaction.set(debtRef, {
 							customerId: orderData.customerId,
 							customerName: orderData.customerName,
-							type: diffDebt > 0 ? 'debt_increase' : 'payment',
+							type: diffDebt > 0 ? 'debt_increase' : 'adjustment',
+							...(diffDebt < 0 ? { adjustmentKind: 'order_edit_decrease', signedAmount: diffDebt } : {}),
 							amount: Math.abs(diffDebt),
 							orderId: editId,
-							note: diffDebt > 0 ? `Cập nhật đơn hàng tăng nợ` : `Cập nhật đơn hàng giảm nợ`,
+							note: diffDebt > 0 ? `Cập nhật đơn hàng tăng nợ` : `Điều chỉnh giảm nợ khi cập nhật đơn hàng`,
 							ownerId: owner.ownerId || '',
 							createdBy: auth.currentUser?.uid || '',
-							createdAt: serverTimestamp()
+							createdAt: orderAction.fixedTimestamp
 						});
 						if (custExists && orderData.customerId) {
 							transaction.update(doc(db, 'customers', orderData.customerId), {
 								debt: increment(diffDebt),
 								totalDebt: increment(diffDebt),
 								totalOrdersAmount: increment(diffDebt),
-								updatedAt: serverTimestamp()
+								updatedAt: orderAction.fixedTimestamp
 							});
 						}
 					}
-					const existingLogsQ = query(
-						collection(db, 'inventory_logs'),
-						where('ownerId', '==', owner.ownerId),
-						where('orderId', '==', editId)
-					);
-					const existingLogsSnap = await getDocs(existingLogsQ);
+					for (const [index, target] of existingOrderRollbackTargets.entries()) {
+						const productId = String(target.productId || '');
+						const qty = Math.abs(Number(target.qty) || 0);
+						if (!productId || qty <= 0) continue;
 
-					for (const logDoc of existingLogsSnap.docs) {
-						const logData = logDoc.data();
-						if (logData.productId && logData.qty) {
-							const productExists = products.some((p: any) => p.id === logData.productId);
-							if (productExists) {
-								transaction.update(doc(db, 'products', logData.productId), {
-									stock: increment(logData.qty)
-								});
-							}
+						if (freshProducts[productId]) {
+							transaction.update(doc(db, 'products', productId), {
+								stock: increment(qty),
+								updatedAt: orderAction.fixedTimestamp,
+							});
 						}
-						transaction.delete(logDoc.ref);
+						const returnLogId = getStableActionDocId(orderScope, orderAction, `return_${index}_${productId}`);
+						transaction.set(doc(db, 'inventory_logs', returnLogId), buildOrderReturnMovement({
+							productId,
+							originProductId: target.originProductId || productId,
+							qty,
+							orderId: editId,
+							ownerId: owner.ownerId || '',
+							actionId: orderAction.actionId,
+							referenceLineId: `${orderAction.actionId}:return:${index}:${productId}`,
+							customerName: orderData.customerName,
+							productName: target.productName || 'Sản phẩm',
+							userName: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
+							createdAt: orderAction.fixedTimestamp,
+							note: `Hoàn số xuất chưa bù của đơn khi sửa #${editId.slice(0, 8)}`,
+						}));
 					}
 
 					if (orderStatus === 'Đơn chốt') {
-						stockDeletions.forEach((del: any) => {
+						stockDeletions.forEach((del: any, idx: number) => {
 							const productExists = products.some((p: any) => p.id === del.productId);
 							if (productExists) {
-								transaction.update(doc(db, 'products', del.productId), {
-									stock: increment(-del.qty)
-								});
+								transaction.update(
+									doc(db, 'products', del.productId),
+									{ stock: increment(-del.qty) },
+									!del.isMissing ? { precondition: { minStock: del.qty } } : undefined,
+								);
 							}
-							const invLogRef = doc(collection(db, 'inventory_logs'));
+							const invLogRef = doc(db, 'inventory_logs', getStableActionDocId(orderScope, orderAction, `inv_${idx}`));
 							transaction.set(invLogRef, {
 								productId: del.productId,
+								originProductId: del.originProductId || del.productId,
 								orderId: editId,
+								referenceType: 'order',
+								referenceId: editId,
+								referenceLineId: del.referenceLineId || '',
 								customerName: orderData.customerName,
 								productName: del.productName,
 								type: 'out',
+								direction: 'out',
 								qty: del.qty,
 								note: `Cập nhật đơn hàng (FIFO) cho ${orderData.customerName}`,
 								ownerId: owner.ownerId || '',
 								user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-								createdAt: serverTimestamp()
+								createdAt: orderAction.fixedTimestamp
 							});
 						});
 					}
 
-					const auditRef = doc(collection(db, 'audit_logs'));
+					const auditRef = doc(db, 'audit_logs', getStableActionDocId(orderScope, orderAction, 'audit'));
 					transaction.set(auditRef, {
 						action: 'Cập nhật đơn hàng',
 						user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
 						userId: auth.currentUser?.uid || '',
 						ownerId: owner.ownerId || '',
 						details: `Đã cập nhật đơn hàng: ${orderData.customerName} - Tổng: ${finalTotal.toLocaleString('vi-VN')} đ`,
-						createdAt: serverTimestamp()
+						createdAt: orderAction.fixedTimestamp
 					});
-				});
+				}, { idempotencyKey: orderAction.actionId, pendingScope: orderScope });
+				clearPendingAction(orderScope);
 
 				const actorName = owner.userDisplayName || auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên';
 				notifyOrderEvent(owner.ownerId, {
@@ -1248,7 +1272,10 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 				}).catch(err => console.warn('Lỗi gửi Telegram khi sửa đơn:', err));
 
 			} else {
-				orderData.createdAt = Timestamp.now();
+				orderData.createdAt = {
+					seconds: Math.floor(Date.parse(orderAction.fixedTimestamp) / 1000),
+					nanoseconds: 0,
+				};
 				let newOrderId = '';
 
 				await runTransaction(db, async (transaction) => {
@@ -1279,12 +1306,12 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 						custExists = custSnap.exists();
 					}
 
-					const newOrderRef = doc(collection(db, 'orders'));
-					newOrderId = newOrderRef.id;
+					newOrderId = getStableActionDocId(orderScope, orderAction, 'order');
+					const newOrderRef = doc(db, 'orders', newOrderId);
 					transaction.set(newOrderRef, orderData);
 
 					if (orderStatus === 'Đơn chốt' && orderData.customerId && custExists) {
-						const debtRef = doc(collection(db, 'debts'));
+						const debtRef = doc(db, 'debts', getStableActionDocId(orderScope, orderAction, 'debt'));
 						transaction.set(debtRef, {
 							customerId: orderData.customerId,
 							customerName: orderData.customerName,
@@ -1294,17 +1321,17 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 							note: `Tạo đơn hàng mới`,
 							ownerId: owner.ownerId || '',
 							createdBy: auth.currentUser?.uid || '',
-							createdAt: serverTimestamp()
+							createdAt: orderAction.fixedTimestamp
 						});
 						transaction.update(doc(db, 'customers', orderData.customerId), {
 							debt: increment(Number(finalTotal || 0)),
 							totalDebt: increment(Number(finalTotal || 0)),
 							totalOrdersAmount: increment(Number(finalTotal || 0)),
-							updatedAt: serverTimestamp()
+							updatedAt: orderAction.fixedTimestamp
 						});
 					}
 
-					const notifRef = doc(collection(db, 'notifications'));
+					const notifRef = doc(db, 'notifications', getStableActionDocId(orderScope, orderAction, 'notif'));
 					transaction.set(notifRef, {
 						title: 'Đơn hàng mới',
 						message: `Đơn hàng cho ${orderData.customerName} đã được tạo thành công: ${finalTotal.toLocaleString('vi-VN')} đ`,
@@ -1312,30 +1339,37 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 						orderId: newOrderRef.id,
 						userId: owner.ownerId,
 						read: false,
-						createdAt: serverTimestamp()
+						createdAt: orderAction.fixedTimestamp
 					});
 
 					if (orderStatus === 'Đơn chốt') {
-						stockDeletions.forEach((del: any) => {
+						stockDeletions.forEach((del: any, idx: number) => {
 							const productExists = products.some((p: any) => p.id === del.productId);
 							if (productExists) {
-								transaction.update(doc(db, 'products', del.productId), {
-									stock: increment(-del.qty)
-								});
+								transaction.update(
+									doc(db, 'products', del.productId),
+									{ stock: increment(-del.qty) },
+									!del.isMissing ? { precondition: { minStock: del.qty } } : undefined,
+								);
 							}
 
-							const invLogRef = doc(collection(db, 'inventory_logs'));
+							const invLogRef = doc(db, 'inventory_logs', getStableActionDocId(orderScope, orderAction, `inv_${idx}`));
 							transaction.set(invLogRef, {
 								productId: del.productId,
+								originProductId: del.originProductId || del.productId,
 								orderId: newOrderRef.id,
+								referenceType: 'order',
+								referenceId: newOrderRef.id,
+								referenceLineId: del.referenceLineId || '',
 								customerName: orderData.customerName,
 								productName: del.productName,
 								type: 'out',
+								direction: 'out',
 								qty: del.qty,
 								note: `Xuất đơn hàng (FIFO) cho ${orderData.customerName}`,
 								ownerId: owner.ownerId || '',
 								user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
-								createdAt: serverTimestamp()
+								createdAt: orderAction.fixedTimestamp
 							});
 						});
 					}
@@ -1374,16 +1408,17 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 						}
 					}
 
-					const logRef = doc(collection(db, 'audit_logs'));
+					const logRef = doc(db, 'audit_logs', getStableActionDocId(orderScope, orderAction, 'audit'));
 					transaction.set(logRef, {
 						action: 'Lên đơn hàng mới',
 						user: auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên',
 						userId: auth.currentUser?.uid || '',
 						ownerId: owner.ownerId || '',
 						details: `Đã tạo đơn hàng cho ${orderData.customerName} - Tổng tiền: ${finalTotal.toLocaleString('vi-VN')} đ${couponCode ? ` (Mã: ${couponCode})` : ''}`,
-						createdAt: serverTimestamp()
+						createdAt: orderAction.fixedTimestamp
 					});
-				});
+				}, { idempotencyKey: orderAction.actionId, pendingScope: orderScope });
+				clearPendingAction(orderScope);
 
 				const actorName = owner.userDisplayName || auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên';
 				notifyOrderEvent(owner.ownerId, {
@@ -1409,8 +1444,13 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 					onSuccess(false);
 				}
 			}
-		} catch (error) {
-			showToast("Lỗi khi lưu đơn hàng: " + error, "error");
+		} catch (error: any) {
+			const orderScope = editId ? `order_edit:${editId}` : 'order_create';
+			const classified = classifyBatchError(error);
+			if (classified.shouldClearPending) {
+				clearPendingAction(orderScope);
+			}
+			showToast(classified.message, classified.category === 'NETWORK_OR_UNKNOWN' ? 'error' : 'warning');
 		} finally {
 			isSubmittingRef.current = false;
 			setIsSubmitting(false);

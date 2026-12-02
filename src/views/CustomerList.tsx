@@ -11,7 +11,7 @@ import { useCustomers } from '../hooks/useCustomers';
 import { useScroll } from '../context/ScrollContext';
 import { useToast } from '../components/shared/Toast';
 import { CustomerSchema, getOptimizedImageUrl, normalizePhoneDisplay } from '../utils/validation';
-import { saveWorkbookToFile } from '../utils/excelExport';
+import { saveWorkbookToFile, formatCustomerRowsForExcel, CUSTOMER_EXCEL_HEADERS, buildWorksheetWithHeaders } from '../utils/excelExport';
 import { isNativeApp } from '../utils/platform';
 
 import { CustomerHeader } from '../components/customers/CustomerHeader';
@@ -680,41 +680,9 @@ const CustomerList = () => {
 		try {
 			showToast("Đang chuẩn bị dữ liệu xuất Excel...", "info");
 			const XLSX = await import('xlsx');
-			
-			const dataToExport = filteredAndSortedCustomers.map((c, index) => ({
-				"STT": index + 1,
-				"Mã khách": c.id ? c.id.slice(0, 8).toUpperCase() : '',
-				"Tên khách hàng": c.name || '',
-				"Tên cơ sở / Cửa hàng": c.businessName || '',
-				"Số điện thoại": normalizePhoneDisplay(c.phone),
-				"Phân loại": c.type || 'Chưa phân loại',
-				"Tuyến đường / Khu vực": c.route || '',
-				"Địa chỉ": c.address || '',
-				"Mã số thuế": c.taxCode || '',
-				"Tên xuất HĐ": c.taxName || '',
-				"Địa chỉ xuất HĐ": c.taxAddress || '',
-				"Hạn mức nợ (VNĐ)": Number(c.creditLimit || 0),
-				"Trạng thái": c.status || 'Hoạt động',
-				"Ghi chú": c.note || ''
-			}));
 
-			const ws = XLSX.utils.json_to_sheet(dataToExport);
-			ws['!cols'] = [
-				{ wch: 6 },
-				{ wch: 12 },
-				{ wch: 26 },
-				{ wch: 26 },
-				{ wch: 15 },
-				{ wch: 18 },
-				{ wch: 18 },
-				{ wch: 35 },
-				{ wch: 16 },
-				{ wch: 25 },
-				{ wch: 35 },
-				{ wch: 18 },
-				{ wch: 14 },
-				{ wch: 25 },
-			];
+			const dataToExport = formatCustomerRowsForExcel(filteredAndSortedCustomers);
+			const ws = buildWorksheetWithHeaders(XLSX, dataToExport, CUSTOMER_EXCEL_HEADERS);
 
 			const wb = XLSX.utils.book_new();
 			XLSX.utils.book_append_sheet(wb, ws, "Khách hàng");

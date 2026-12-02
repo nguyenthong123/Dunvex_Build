@@ -140,13 +140,19 @@ describe('fakeFirestore web writes', () => {
 
   it('keeps native writes to collections outside VPS sync on the direct API path', async () => {
     mocks.platform.isNative = true;
-    mocks.localDb.saveDoc.mockResolvedValue(undefined);
+    mocks.localDb.saveDoc.mockResolvedValue('captured-local-version');
     mocks.api.createDocument.mockResolvedValue('audit-1');
 
     await addDoc(new FakeCollectionRef('audit_logs'), { ownerId: 'owner-1', action: 'create' });
 
     expect(mocks.api.createDocument).toHaveBeenCalledOnce();
-    expect(mocks.localDb.markAsSynced).toHaveBeenCalledOnce();
+    const savedId = mocks.localDb.saveDoc.mock.calls[0][1] as string;
+    expect(mocks.localDb.markAsSynced).toHaveBeenCalledWith(
+      'audit_logs',
+      [savedId],
+      undefined,
+      { [savedId]: 'captured-local-version' },
+    );
   });
 
   it('shares one local collection read between concurrent Windows startup subscriptions', async () => {

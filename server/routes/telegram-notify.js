@@ -59,7 +59,7 @@ async function handler(req, res) {
     let n8nSuccess = false;
     let n8nAccepted = false;
     try {
-      const n8nWebhookUrl = process.env.N8N_ALERT_HUB_URL || "https://34-133-127-214.nip.io/webhook/dunvex-events";
+      const n8nWebhookUrl = process.env.N8N_ALERT_HUB_URL || "https://34-169-201-51.sslip.io/webhook/dunvex-events";
       const n8nRes = await fetch(n8nWebhookUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -71,7 +71,7 @@ async function handler(req, res) {
           message,
           data
         }),
-        signal: AbortSignal.timeout(15000)
+        signal: AbortSignal.timeout(3500)
       });
       if (n8nRes.ok) {
         n8nSuccess = true;

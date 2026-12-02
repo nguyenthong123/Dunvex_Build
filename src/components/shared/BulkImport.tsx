@@ -1,9 +1,30 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useMemo, useEffect, useCallback } from 'react';
 import { db, auth } from '../../services/firebase';
 import { collection, writeBatch, doc, serverTimestamp, addDoc, getDocs, query, where } from '../../services/firebase';
 import { X, Upload, FileSpreadsheet, CheckCircle2, AlertCircle, Download, Link as LinkIcon, Globe } from 'lucide-react';
 import { useToast } from './Toast';
 import { getOptimizedImageUrl } from '../../utils/validation';
+import { isNativeApp } from '../../utils/platform';
+import {
+	classifyBatchError,
+	getStableActionDocId,
+	PENDING_ACTION_EVENT,
+} from '../../services/actionIdempotency';
+import { batchWrite } from '../../services/apiClient';
+import { PendingActionRecoveryBanner } from './PendingActionRecoveryBanner';
+import {
+	BULK_IMPORT_RUN_EVENT,
+	buildBulkImportFileSignature,
+	clearBulkImportRunAtomic,
+	finalizeBulkImportChunk,
+	getBulkImportRunSummary,
+	prepareBulkImportChunkAction,
+	resolveBulkImportRowTarget,
+	startOrResumeImportRunAtomic,
+	updateBulkImportRunChunkStatusAtomic,
+	verifyPendingBulkRunOnServer,
+	withBulkChunkExecutionLock,
+} from '../../services/bulkImportHelper';
 
 interface BulkImportProps {
 	type: 'customers' | 'products';
@@ -35,6 +56,24 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 	const [missingSkuCount, setMissingSkuCount] = useState(0);
 	const [generatingSkus, setGeneratingSkus] = useState(false);
 	const fileInputRef = useRef<HTMLInputElement>(null);
+	const pendingScopePrefixes = useMemo(() => [`bulk_import_${type}_${ownerId}_`], [type, ownerId]);
+	const [runSummary, setRunSummary] = useState(() => getBulkImportRunSummary(type, ownerId));
+
+	const refreshRunSummary = useCallback(() => {
+		setRunSummary(getBulkImportRunSummary(type, ownerId));
+	}, [type, ownerId]);
+
+	useEffect(() => {
+		refreshRunSummary();
+		window.addEventListener(BULK_IMPORT_RUN_EVENT, refreshRunSummary);
+		window.addEventListener(PENDING_ACTION_EVENT, refreshRunSummary);
+		window.addEventListener('storage', refreshRunSummary);
+		return () => {
+			window.removeEventListener(BULK_IMPORT_RUN_EVENT, refreshRunSummary);
+			window.removeEventListener(PENDING_ACTION_EVENT, refreshRunSummary);
+			window.removeEventListener('storage', refreshRunSummary);
+		};
+	}, [refreshRunSummary]);
 
 	const fieldConfig: Record<string, { title: string, fields: FieldConfig[] }> = {
 		customers: {
@@ -517,20 +556,29 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 		}
 	};
 
-	const handleImport = async () => {
+	const handleImport = async (options?: { forceNewRun?: boolean }) => {
 		if (data.length === 0) return;
 		setImporting(true);
 
 		try {
-			// Start import
-			
+			const batchSize = 500;
+			const totalBatches = Math.ceil(data.length / batchSize);
+			const fileSignature = buildBulkImportFileSignature(type, ownerId, data);
+
+			// Atomically persist or resume the import run under Web Lock BEFORE querying/writing anything
+			const activeRun = await startOrResumeImportRunAtomic({
+				type,
+				ownerId,
+				totalChunks: totalBatches,
+				fileSignature,
+				forceNewRun: options?.forceNewRun === true,
+			});
+
 			// 1. Fetch existing items to check for duplicates
 			const q = query(collection(db, type), where('ownerId', '==', ownerId));
 			const snapshot = await getDocs(q);
 			const existingItems = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
 
-			const batchSize = 500;
-			const totalBatches = Math.ceil(data.length / batchSize);
 			let totalUpdated = 0;
 			let totalCreated = 0;
 			const matchedDocIds = new Set<string>();
@@ -538,11 +586,10 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 			const normalize = (s: string) => String(s || '').toLowerCase().replace(/[\s\u00A0]+/g, ' ').trim();
 
 			for (let i = 0; i < totalBatches; i++) {
-				const batch = writeBatch(db);
 				const currentChunk = data.slice(i * batchSize, (i + 1) * batchSize);
 
-				currentChunk.forEach(item => {
-					// Check if item already exists
+				// Resolve matched existing docs before building content-based idempotency signature
+				const resolvedChunk = currentChunk.map(item => {
 					let existingDocId = '';
 					let existingItem: any = null;
 
@@ -567,14 +614,10 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 
 						// Priority 3: Fuzzy Fallback for updating basic product information 
 						// ONLY if the category is the same or not significant.
-						// If user has SKU X in "Gói 4 kiện" and uploads SKU X in "Gói 6 kiện", 
-						// Priority 1 & 2 will fail, and we WON'T match here to avoid overwriting.
 						if (!existingItem && cleanSku) {
 							const skuMatch = existingItems.find((e: any) => !matchedDocIds.has(e.id) && normalize(e.sku) === cleanSku);
 							if (skuMatch) {
 								const existingCat = normalize(skuMatch.category || '');
-								// If categories match or are both generic, allow update.
-								// If they represent different price tiers (contain numbers/keywords), treat as distinct.
 								const isDifferentTier = (cleanCat.includes('giá') || cleanCat.includes('kiện') || 
 														existingCat.includes('giá') || existingCat.includes('kiện')) && 
 														cleanCat !== existingCat;
@@ -595,46 +638,149 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 						matchedDocIds.add(existingDocId);
 					}
 
-					const docRef = existingDocId ? doc(db, type, existingDocId) : doc(collection(db, type));
-
-					// Important: If updating and the new data has no SKU (e.g. column deleted), 
-					// preserve the OLD SKU instead of setting it to empty.
-					const finalItem = { ...item };
-					if (existingDocId && !item.sku && existingItem.sku) {
-						finalItem.sku = existingItem.sku;
-					}
-
-					const dataToSet: any = {
-						ownerId,
-						ownerEmail,
-						[existingDocId ? 'updatedAt' : 'createdAt']: serverTimestamp(),
-						[existingDocId ? 'updatedBy' : 'createdBy']: auth.currentUser?.uid,
-						[existingDocId ? 'updatedByEmail' : 'createdByEmail']: auth.currentUser?.email,
-						status: item.status || (type === 'customers' ? 'Hoạt động' : 'Kinh doanh')
-					};
-
-					// Only include fields that were actually in the spreadsheet if updating
-					config.fields.forEach(f => {
-						if (!existingDocId || !item[`_${f.key}_isMissing`]) {
-							dataToSet[f.key] = item[f.key];
-						}
-					});
-
-					// Remove internal tracking keys before saving
-					Object.keys(dataToSet).forEach(k => {
-						if (k.startsWith('_') && k.endsWith('_isMissing')) delete dataToSet[k];
-					});
-
-					if (existingDocId) {
-						batch.update(docRef, dataToSet);
-						totalUpdated++;
-					} else {
-						batch.set(docRef, dataToSet);
-						totalCreated++;
-					}
+					return { item, existingDocId, existingItem };
 				});
 
-				await batch.commit();
+				await withBulkChunkExecutionLock(
+					{
+						type,
+						ownerId,
+						runId: activeRun.runId,
+						chunkIndex: i,
+					},
+					async () => {
+						const {
+							scope: importScope,
+							alreadyCommitted,
+							action: importAction,
+						} = await prepareBulkImportChunkAction({
+							type,
+							ownerId,
+							chunkIndex: i,
+							runId: activeRun.runId,
+							rows: resolvedChunk.map(r => ({
+								rowData: r.item,
+								matchedExistingId: r.existingDocId,
+							})),
+						});
+
+						if (alreadyCommitted || !importAction) {
+							return;
+						}
+
+						try {
+							if (Array.isArray(importAction.operations) && importAction.operations.length > 0) {
+								await batchWrite(importAction.operations, { idempotencyKey: importAction.actionId });
+								await finalizeBulkImportChunk(importScope, type, ownerId, i);
+								return;
+							}
+
+							const batch = writeBatch(db, { idempotencyKey: importAction.actionId, pendingScope: importScope });
+
+							resolvedChunk.forEach(({ item, existingDocId, existingItem }, rowIdx) => {
+								const { targetDocId, isUpdate } = resolveBulkImportRowTarget(importScope, importAction, rowIdx, existingDocId);
+								const docRef = doc(db, type, targetDocId);
+
+								// Important: If updating and the new data has no SKU (e.g. column deleted), 
+								// preserve the OLD SKU instead of setting it to empty.
+								const finalItem = { ...item };
+								if (isUpdate && !item.sku && existingItem?.sku) {
+									finalItem.sku = existingItem.sku;
+								}
+
+								const dataToSet: any = {
+									ownerId,
+									ownerEmail,
+									[isUpdate ? 'updatedAt' : 'createdAt']: importAction.fixedTimestamp,
+									[isUpdate ? 'updatedBy' : 'createdBy']: auth.currentUser?.uid,
+									[isUpdate ? 'updatedByEmail' : 'createdByEmail']: auth.currentUser?.email,
+									status: item.status || (type === 'customers' ? 'Hoạt động' : 'Kinh doanh')
+								};
+
+								// Only include fields that were actually in the spreadsheet if updating
+								config.fields.forEach(f => {
+									if (!isUpdate || !item[`_${f.key}_isMissing`]) {
+										dataToSet[f.key] = item[f.key];
+									}
+								});
+
+								// Remove internal tracking keys before saving
+								Object.keys(dataToSet).forEach(k => {
+									if (k.startsWith('_') && k.endsWith('_isMissing')) delete dataToSet[k];
+								});
+
+								if (isUpdate) {
+									batch.update(docRef, dataToSet);
+									if (type === 'products' && dataToSet.stock !== undefined) {
+										const oldStock = Number(existingItem?.stock) || 0;
+										const newStock = Number(dataToSet.stock) || 0;
+										const diff = Math.round(((newStock - oldStock) + Number.EPSILON) * 1000) / 1000;
+										if (diff !== 0) {
+											const invLogId = getStableActionDocId(importScope, importAction, `inv_${rowIdx}`);
+											const invLogRef = doc(db, 'inventory_logs', invLogId);
+											batch.set(invLogRef, {
+												productId: targetDocId,
+												type: 'audit',
+												diffType: diff > 0 ? 'increase' : 'decrease',
+												direction: diff > 0 ? 'in' : 'out',
+												referenceType: 'excel_import',
+												referenceId: importAction.actionId,
+												referenceLineId: `${importAction.actionId}:line:${rowIdx}:${targetDocId}`,
+												productName: finalItem.name || existingItem?.name || '',
+												sku: finalItem.sku || existingItem?.sku || '',
+												unit: finalItem.unit || existingItem?.unit || '',
+												qty: Math.abs(diff),
+												note: `Import Excel cập nhật tồn: ${oldStock} -> ${newStock}`,
+												ownerId,
+												user: auth.currentUser?.displayName || auth.currentUser?.email || 'Hệ thống',
+												createdAt: importAction.fixedTimestamp,
+											});
+										}
+									}
+									totalUpdated++;
+								} else {
+									batch.set(docRef, dataToSet);
+									if (type === 'products') {
+										const initStock = Number(dataToSet.stock) || 0;
+										if (initStock > 0) {
+											const invLogId = getStableActionDocId(importScope, importAction, `inv_${rowIdx}`);
+											const invLogRef = doc(db, 'inventory_logs', invLogId);
+											batch.set(invLogRef, {
+												productId: docRef.id,
+												type: 'init',
+												direction: 'in',
+												referenceType: 'excel_import',
+												referenceId: importAction.actionId,
+												referenceLineId: `${importAction.actionId}:line:${rowIdx}:${docRef.id}`,
+												productName: finalItem.name || '',
+												sku: finalItem.sku || '',
+												unit: finalItem.unit || '',
+												qty: initStock,
+												note: 'Khởi tạo tồn kho từ Import Excel',
+												ownerId,
+												user: auth.currentUser?.displayName || auth.currentUser?.email || 'Hệ thống',
+												createdAt: importAction.fixedTimestamp,
+											});
+										}
+									}
+									totalCreated++;
+								}
+							});
+
+							await batch.commit();
+							await finalizeBulkImportChunk(importScope, type, ownerId, i);
+						} catch (chunkErr: any) {
+							const classifiedChunk = classifyBatchError(chunkErr);
+							await updateBulkImportRunChunkStatusAtomic(
+								type,
+								ownerId,
+								i,
+								classifiedChunk.category === 'IDEMPOTENCY_CONFLICT' ? 'conflict' : 'error',
+							);
+							throw chunkErr;
+						}
+					},
+				);
 			}
 
 			await addDoc(collection(db, 'audit_logs'), {
@@ -651,10 +797,52 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 			showToast(`Thành công! Đã cập nhật ${totalUpdated} và thêm mới ${totalCreated} ${config.title}.`, "success");
 		} catch (err: any) {
 			console.error("[BulkImport] Import error:", err);
-			console.error("[BulkImport] Error details:", { code: err.code, message: err.message, stack: err.stack });
-			showToast("Lỗi khi nhập dữ liệu: " + (err.code || err.message), "error");
+			const classified = classifyBatchError(err);
+			showToast(classified.message, "error");
 		} finally {
+			refreshRunSummary();
 			setImporting(false);
+		}
+	};
+
+	const handleContinuePendingRun = async () => {
+		if (data.length > 0 && step === 2) {
+			await handleImport({ forceNewRun: false });
+			return;
+		}
+		setImporting(true);
+		try {
+			const res = await verifyPendingBulkRunOnServer(type, ownerId);
+			showToast(
+				res.message,
+				res.conflictCount > 0 ? 'error' : res.missingOperationsLocked || res.errorCount > 0 ? 'warning' : 'info',
+			);
+			if (res.committedCount > 0) {
+				onSuccess?.();
+			}
+		} finally {
+			refreshRunSummary();
+			setImporting(false);
+		}
+	};
+
+	const handleStartNewRun = async () => {
+		if (!runSummary.canStartNew) {
+			showToast(runSummary.blockReason || 'Không thể bắt đầu lần import mới khi còn chunk chưa xác định.', 'warning');
+			return;
+		}
+		try {
+			await clearBulkImportRunAtomic(type, ownerId);
+		} catch (err: any) {
+			showToast(classifyBatchError(err).message, 'warning');
+			refreshRunSummary();
+			return;
+		}
+		refreshRunSummary();
+		if (data.length > 0 && step === 2) {
+			await handleImport({ forceNewRun: true });
+		} else {
+			showToast('Đã sẵn sàng cho lần import mới. Vui lòng chọn file dữ liệu.', 'info');
 		}
 	};
 
@@ -682,6 +870,61 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 				</div>
 
 				<div className="flex-1 overflow-y-auto p-8 custom-scrollbar">
+					{!isNativeApp() && (runSummary.run || runSummary.pendingActionsCount > 0) && (
+						<div className="mb-4 rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 text-xs text-slate-800 dark:border-indigo-800/50 dark:bg-indigo-950/30 dark:text-slate-100">
+							<div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+								<div>
+									<p className="font-black text-indigo-900 dark:text-indigo-200">
+										Trạng thái phiên import {runSummary.run ? `(${runSummary.run.runId})` : ''}
+									</p>
+									<p className="text-[11px] opacity-80">
+										Retry cùng phiên dùng lại đúng mã thao tác và mapping đích. Để tải lại cùng file như lần nhập mới, hãy bấm “Bắt đầu lần import mới” sau khi phiên cũ hoàn tất/xử lý xong.
+									</p>
+								</div>
+								<div className="flex flex-wrap gap-2">
+									<button
+										type="button"
+										disabled={importing}
+										onClick={handleContinuePendingRun}
+										className="rounded-xl bg-indigo-600 px-3 py-1.5 font-bold text-white hover:bg-indigo-700 disabled:opacity-50"
+									>
+										Tiếp tục/khôi phục lần import đang chờ
+									</button>
+									<button
+										type="button"
+										disabled={importing || !runSummary.canStartNew}
+										onClick={handleStartNewRun}
+										title={runSummary.blockReason || ''}
+										className="rounded-xl border border-indigo-300 bg-white px-3 py-1.5 font-bold text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 disabled:cursor-not-allowed dark:bg-slate-900 dark:border-indigo-700 dark:text-indigo-300"
+									>
+										Bắt đầu lần import mới
+									</button>
+								</div>
+							</div>
+							<div className="flex flex-wrap gap-3 text-[11px] font-semibold">
+								<span className="text-emerald-700 dark:text-emerald-400">Đã hoàn tất: {runSummary.committed}</span>
+								<span className="text-amber-700 dark:text-amber-400">Đang chờ: {runSummary.pending}</span>
+								<span className="text-rose-700 dark:text-rose-400">Lỗi: {runSummary.error}</span>
+								<span className="text-purple-700 dark:text-purple-400">
+									Cần đối chiếu: {runSummary.conflict + runSummary.unresolvedSubmittedCount}
+								</span>
+							</div>
+							{!runSummary.canStartNew && runSummary.blockReason && (
+								<p className="mt-2 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+									{runSummary.blockReason}
+								</p>
+							)}
+						</div>
+					)}
+					<PendingActionRecoveryBanner
+						scopePrefixes={pendingScopePrefixes}
+						title={`Phát hiện phiên nhập ${config.title} đang chờ xác nhận`}
+						onRecovered={() => {
+							refreshRunSummary();
+							onSuccess?.();
+						}}
+						showToast={showToast}
+					/>
 					{step === 1 ? (
 						<div className="space-y-8">
 							{/* Method Selector */}
@@ -890,7 +1133,7 @@ const BulkImport: React.FC<BulkImportProps> = ({ type, ownerId, ownerEmail, onCl
 							</div>
 
 							<button
-								onClick={handleImport}
+								onClick={() => handleImport()}
 								disabled={importing}
 								className="w-full bg-[#FF6D00] text-white py-5 rounded-[2rem] font-black text-sm uppercase tracking-[0.2em] shadow-2xl shadow-orange-500/30 hover:bg-orange-600 active:scale-[0.98] transition-all flex items-center justify-center gap-3 disabled:opacity-50"
 							>

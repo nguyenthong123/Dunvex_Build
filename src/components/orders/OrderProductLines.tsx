@@ -15,7 +15,7 @@ interface OrderProductLinesProps {
 	setLineSearchQuery: (query: string) => void;
 	categories: any[];
 	products: any[];
-	getEffectiveStock: (product: any) => number;
+	getEffectiveStock: (product: any) => number | null;
 	copyToClipboard: (text: string, label: string) => void;
 	setShowScanner: (show: boolean) => void;
 	normalizeText: (text: string) => string;

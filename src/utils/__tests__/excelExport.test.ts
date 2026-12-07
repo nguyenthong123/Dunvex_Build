@@ -447,12 +447,17 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     expect(custRows[0]['Kinh độ']).toBe(106.5);
 
     const prodRows = formatProductRowsForExcel([
-      { id: 'prod_ViewFullId_123456', name: 'SP A', linkedProductId: 'prod_Src_999', excludeProfit: true },
+      { id: 'prod_ViewFullId_123456', name: 'SP A', linkedProductId: 'prod_Src_999', excludeProfit: true, createdAt: '2026-04-15T08:00:00.000Z' },
+      { id: 'prod_NoDate_654321', name: 'SP B' },
     ]);
     expect(prodRows[0]['ID sản phẩm']).toBe('prod_ViewFullId_123456');
     expect(prodRows[0]['Mã SKU']).toBe('');
     expect(prodRows[0]['ID sản phẩm kho nguồn']).toBe('prod_Src_999');
     expect(prodRows[0]['Không tính lợi nhuận']).toBe(true);
+    expect(prodRows[0]['Ngày tạo']).toBe('26/10/2026');
+    expect(prodRows[0]['Ngày tạo ISO']).toBe('2026-04-15');
+    expect(prodRows[1]['Ngày tạo']).toBe('');
+    expect(prodRows[1]['Ngày tạo ISO']).toBe('');
 
     const debtSummaryRows = formatCustomerDebtSummaryRowsForExcel([
       { id: 'cust_DebtSummary_FullId', name: 'Khách B', phone: 912345678, currentDebt: 500000 },
@@ -605,6 +610,13 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     expect(orders[4]['Mã đơn']).toBe('DH105');
     expect(orders[4]['ID khách hàng']).toBe('');
     expect(orders[4]['Trạng thái khớp khách']).toBe('Không tìm thấy');
+
+    // Theo R1: chỉ khách có phát sinh khớp (DH101, DH102) được giữ; khách trùng tên không khớp (dupCust1Id, dupCust2Id) bị loại
+    const customerIdsInSheet = new Set(readSheetRows(parsedWb, 'Khách hàng').map((r) => r['ID khách hàng']));
+    expect(customerIdsInSheet.has(oldCustId)).toBe(true);
+    expect(customerIdsInSheet.has(uniquePhoneCustId)).toBe(true);
+    expect(customerIdsInSheet.has(dupCust1Id)).toBe(false);
+    expect(customerIdsInSheet.has(dupCust2Id)).toBe(false);
   });
 
   it('should still include ID khách hàng header in Đơn hàng sheet when there are zero orders', async () => {
@@ -721,4 +733,229 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     expect(orderDetailRows[0]['ID sản phẩm']).toBe(oldProdId);
     expect(productIdsInSheet.has(orderDetailRows[0]['ID sản phẩm'])).toBe(true);
   });
+
+  it('should filter master catalogs by date range or in-range activity (R1-R5) and reconcile counts in serialized .xlsx', async () => {
+    const custAugNoTx = 'cust_Aug2026_NoTx_FullId_01';
+    const custDecWithMarOrder = 'cust_Dec2025_MarOrder_FullId_02';
+    const custFebNoTx = 'cust_Feb2026_NoTx_FullId_03';
+    const custNoCreatedAt = 'cust_NoCreatedAt_FullId_04';
+
+    const prodSepUnsold = 'prod_Sep2026_Unsold_FullId_01';
+    const prod2025SoldApr = 'prod_2025_SoldApr_FullId_02';
+    const prodNoCreatedAt = 'prod_NoCreatedAt_FullId_03';
+
+    const supOldWithPo = 'sup_Old2025_WithPo_FullId_01';
+    const supAugNoTx = 'sup_Aug2026_NoTx_FullId_02';
+
+    vi.mocked(isNativeApp).mockReturnValue(false);
+    vi.mocked(getCollection).mockImplementation(async (colName: string) => {
+      if (colName === 'customers') {
+        return [
+          {
+            id: custAugNoTx,
+            name: 'Khách Tháng 8 Ngoài Khoảng',
+            phone: '0901000001',
+            createdAt: '2026-08-15T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: custDecWithMarOrder,
+            name: 'Khách Tháng 12 Mua Tháng 3',
+            phone: '0901000002',
+            createdAt: '2025-12-10T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: custFebNoTx,
+            name: 'Khách Tháng 2 Không Đơn',
+            phone: '0901000003',
+            createdAt: '2026-02-14T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: custNoCreatedAt,
+            name: 'Khách Thiếu Ngày Tạo',
+            phone: '0901000004',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'products') {
+        return [
+          {
+            id: prodSepUnsold,
+            name: 'Sản phẩm Tháng 9 Chưa Bán',
+            sku: 'SP_SEP_09',
+            priceSell: 100000,
+            createdAt: '2026-09-01T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: prod2025SoldApr,
+            name: 'Sản phẩm 2025 Bán Tháng 4',
+            sku: 'SP_2025_04',
+            priceSell: 200000,
+            createdAt: '2025-05-10T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: prodNoCreatedAt,
+            name: 'Sản phẩm Không Ngày Tạo',
+            sku: 'SP_NODATE',
+            priceSell: 50000,
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'suppliers') {
+        return [
+          {
+            id: supOldWithPo,
+            name: 'NCC Cũ Có Đơn Nhập Tháng 4',
+            phone: '0908000001',
+            totalDebt: 300000,
+            createdAt: '2025-04-01T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+          {
+            id: supAugNoTx,
+            name: 'NCC Tháng 8 Không Phát Sinh',
+            phone: '0908000002',
+            totalDebt: 999000,
+            createdAt: '2026-08-05T08:00:00.000Z',
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'orders') {
+        return [
+          {
+            id: 'ord_mar_2026_01',
+            order_code: 'DH_0326',
+            customerId: custDecWithMarOrder,
+            customerName: 'Khách Tháng 12 Mua Tháng 3',
+            orderDate: '2026-03-20',
+            totalAmount: 200000,
+            items: [
+              { productId: prod2025SoldApr, name: 'Sản phẩm 2025 Bán Tháng 4', qty: 1, price: 200000 },
+            ],
+            ownerId: 'owner_1',
+          },
+          {
+            id: 'ord_aug_2026_out',
+            order_code: 'DH_0826_OUT',
+            customerId: custAugNoTx,
+            customerName: 'Khách Tháng 8 Ngoài Khoảng',
+            orderDate: '2026-08-20',
+            totalAmount: 100000,
+            items: [
+              { productId: prodSepUnsold, name: 'Sản phẩm Tháng 9 Chưa Bán', qty: 1, price: 100000 },
+            ],
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'debts') {
+        return [
+          {
+            id: 'debt_no_date_01',
+            customerId: custDecWithMarOrder,
+            customerName: 'Khách Tháng 12 Mua Tháng 3',
+            type: 'debt_increase',
+            amount: 200000,
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      if (colName === 'purchase_orders') {
+        return [
+          {
+            id: 'po_apr_2026_01',
+            supplierId: supOldWithPo,
+            supplierName: 'NCC Cũ Có Đơn Nhập Tháng 4',
+            orderDate: '2026-04-10',
+            totalAmount: 300000,
+            items: [],
+            ownerId: 'owner_1',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await exportLocalDataToExcel({
+      ownerId: 'owner_1',
+      startDate: '2026-01-01',
+      endDate: '2026-05-31',
+    });
+
+    const xlsxBuffer = XLSX.write(result.workbook, { bookType: 'xlsx', type: 'buffer' });
+    const parsedWb = XLSX.read(xlsxBuffer, { type: 'buffer' });
+
+    // 4.1 - 4.4: Khách hàng
+    const customerRows = readSheetRows(parsedWb, 'Khách hàng');
+    const customerIds = new Set(customerRows.map((r) => r['ID khách hàng']));
+    expect(customerIds.has(custAugNoTx)).toBe(false);        // 4.1: tạo 08/2026, không phát sinh trong khoảng -> loại
+    expect(customerIds.has(custDecWithMarOrder)).toBe(true); // 4.2: tạo 12/2025, có đơn 03/2026 -> giữ
+    expect(customerIds.has(custFebNoTx)).toBe(true);         // 4.3: tạo 02/2026, không đơn -> giữ
+    expect(customerIds.has(custNoCreatedAt)).toBe(true);     // 4.4: thiếu createdAt -> giữ
+    expect(customerRows).toHaveLength(3);
+
+    const orderRows = readSheetRows(parsedWb, 'Đơn hàng');
+    expect(orderRows).toHaveLength(1);
+    expect(orderRows[0]['ID khách hàng']).toBe(custDecWithMarOrder);
+    expect(orderRows[0]['Trạng thái khớp khách']).toBe('Đã khớp');
+
+    // 4.5: Sản phẩm + cột Ngày tạo / Ngày tạo ISO
+    const productHeaders = readSheetHeaders(parsedWb, 'Sản phẩm');
+    expect(productHeaders).toContain('Ngày tạo');
+    expect(productHeaders).toContain('Ngày tạo ISO');
+
+    const productRows = readSheetRows(parsedWb, 'Sản phẩm');
+    const productById = Object.fromEntries(productRows.map((r) => [r['ID sản phẩm'], r]));
+    expect(productById[prodSepUnsold]).toBeUndefined();      // tạo 09/2026, chưa từng bán trong khoảng -> loại
+    expect(productById[prod2025SoldApr]).toBeDefined();      // tạo 2025, bán trong đơn tháng 03/2026 -> giữ
+    expect(productById[prod2025SoldApr]['Ngày tạo']).toBe('26/10/2026');
+    expect(productById[prod2025SoldApr]['Ngày tạo ISO']).toBe('2025-05-10');
+    expect(productById[prodNoCreatedAt]).toBeDefined();      // thiếu createdAt -> giữ
+    expect(productRows).toHaveLength(2);
+
+    // 4.6 & R5: Nhà cung cấp & Dư nợ NCC
+    const supplierRows = readSheetRows(parsedWb, 'Nhà cung cấp');
+    expect(supplierRows).toHaveLength(1);
+    expect(supplierRows[0]['ID nhà cung cấp']).toBe(supOldWithPo);
+
+    const supDebtSummaryRows = readSheetRows(parsedWb, 'Dư nợ NCC');
+    expect(supDebtSummaryRows).toHaveLength(1);
+    expect(supDebtSummaryRows[0]['ID nhà cung cấp']).toBe(supOldWithPo);
+
+    // 4.7: Giao dịch không có ngày vẫn được giữ
+    const debtRows = readSheetRows(parsedWb, 'Công nợ');
+    expect(debtRows).toHaveLength(1);
+    expect(debtRows[0]['ID dòng']).toBe('debt_no_date_01');
+
+    // 4.8: Đối soát khớp số document gốc và số dòng xuất sau lọc
+    const reconciliation = readSheetRows(parsedWb, 'Đối soát');
+    const byCol = Object.fromEntries(reconciliation.map((r) => [r['Collection'], r]));
+    expect(byCol['customers']['Số document']).toBe(4);
+    expect(byCol['customers']['Số dòng xuất']).toBe(3);
+    expect(byCol['products']['Số document']).toBe(3);
+    expect(byCol['products']['Số dòng xuất']).toBe(2);
+    expect(byCol['suppliers']['Số document']).toBe(2);
+    expect(byCol['suppliers']['Số dòng xuất']).toBe(1);
+    expect(byCol['orders']['Số document']).toBe(2);
+    expect(byCol['orders']['Số dòng xuất']).toBe(1);
+    expect(byCol['debts']['Số document']).toBe(1);
+    expect(byCol['debts']['Số dòng xuất']).toBe(1);
+
+    // 4.9: Sheet trống vẫn có header & không lộ ownerId
+    const checkinHeaders = readSheetHeaders(parsedWb, 'Check-in');
+    expect(checkinHeaders).toContain('ID dòng');
+    expect(customerHeadersCheck(parsedWb, 'Khách hàng')).toBe(false);
+    expect(customerHeadersCheck(parsedWb, 'Sản phẩm')).toBe(false);
+  });
 });
+
+function customerHeadersCheck(wb: XLSX.WorkBook, sheetName: string): boolean {
+  return readSheetHeaders(wb, sheetName).includes('ownerId');
+}

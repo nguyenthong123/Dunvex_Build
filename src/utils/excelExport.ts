@@ -97,21 +97,54 @@ function sanitizeShortImageUrl(url: unknown): string {
 	return '';
 }
 
+function parseExportDate(rawDate: unknown): Date | null {
+	if (rawDate === null || rawDate === undefined || rawDate === '') return null;
+	let d: Date | null = null;
+	if (rawDate instanceof Date) {
+		d = rawDate;
+	} else if (typeof rawDate === 'string' || typeof rawDate === 'number') {
+		d = new Date(rawDate);
+	} else if (rawDate && typeof rawDate === 'object') {
+		const obj = rawDate as Record<string, any>;
+		if (typeof obj.toDate === 'function') {
+			d = obj.toDate();
+		} else if (typeof obj.seconds === 'number' && Number.isFinite(obj.seconds)) {
+			d = new Date(obj.seconds * 1000);
+		}
+	}
+	if (!d || isNaN(d.getTime())) return null;
+	return d;
+}
+
 function filterByDate(data: any[], startTS: Date | null, endTS: Date | null) {
 	if (!Array.isArray(data)) return [];
 	if (!startTS && !endTS) return data;
 	return data.filter((item) => {
 		if (!item.createdAt && !item.orderDate && !item.date) return true;
 		const rawDate = item.orderDate || item.date || item.createdAt;
-		let d: Date | null = null;
-		if (rawDate instanceof Date) {
-			d = rawDate;
-		} else if (typeof rawDate === 'string' || typeof rawDate === 'number') {
-			d = new Date(rawDate);
-		} else if (rawDate && typeof rawDate === 'object' && rawDate.seconds) {
-			d = new Date(rawDate.seconds * 1000);
-		}
-		if (!d || isNaN(d.getTime())) return true;
+		const d = parseExportDate(rawDate);
+		if (!d) return true;
+		if (startTS && d < startTS) return false;
+		if (endTS && d > endTS) return false;
+		return true;
+	});
+}
+
+function filterCatalogByDateOrRefs(
+	data: any[],
+	startTS: Date | null,
+	endTS: Date | null,
+	referencedIds: Set<string>
+): any[] {
+	if (!Array.isArray(data)) return [];
+	if (!startTS && !endTS) return data;
+	return data.filter((item) => {
+		if (!item) return false;
+		const idStr = item.id ? String(item.id).trim() : '';
+		if (idStr && referencedIds.has(idStr)) return true;
+
+		const d = parseExportDate(item.createdAt);
+		if (!d) return true;
 		if (startTS && d < startTS) return false;
 		if (endTS && d > endTS) return false;
 		return true;
@@ -197,7 +230,9 @@ export const PRODUCT_EXCEL_HEADERS = [
 	'Không tính lợi nhuận',
 	'Áp hệ số chi phí',
 	'Trạng thái',
-	'Ghi chú'
+	'Ghi chú',
+	'Ngày tạo',
+	'Ngày tạo ISO'
 ];
 
 export function formatProductRowsForExcel(products: any[]): Record<string, any>[] {
@@ -219,7 +254,9 @@ export function formatProductRowsForExcel(products: any[]): Record<string, any>[
 		'Không tính lợi nhuận': Boolean(p.excludeProfit),
 		'Áp hệ số chi phí': Boolean(p.applyOverheadCost),
 		'Trạng thái': p.status || 'Đang kinh doanh',
-		'Ghi chú': p.note || ''
+		'Ghi chú': p.note || '',
+		'Ngày tạo': p.createdAt ? formatDateVN(p.createdAt) : '',
+		'Ngày tạo ISO': formatDateISO(p.createdAt)
 	}));
 }
 
@@ -358,7 +395,8 @@ function createCustomerMatcher(customers: any[]) {
 
 interface ProductMatchResult {
 	productId: string;
-	status: 'Đã khớp' | 'Đã khớp SKU' | 'Trùng sản phẩm' | 'Không tìm thấy';
+	suggestedProductId?: string;
+	status: 'Đã khớp' | 'Cần xác nhận SKU' | 'Trùng sản phẩm' | 'Không tìm thấy';
 	product: any | null;
 }
 
@@ -408,7 +446,8 @@ function createProductMatcher(products: any[]) {
 		if (skuKey) {
 			const skuMatches = bySku.get(skuKey) || [];
 			if (skuMatches.length === 1) {
-				return { productId: String(skuMatches[0].id), status: 'Đã khớp SKU', product: skuMatches[0] };
+				// B3: SKU chỉ là đề xuất, không tự gán productId khi chưa xác nhận
+				return { productId: '', suggestedProductId: String(skuMatches[0].id), status: 'Cần xác nhận SKU', product: skuMatches[0] };
 			}
 			if (skuMatches.length > 1) {
 				return { productId: '', status: 'Trùng sản phẩm', product: null };
@@ -560,8 +599,8 @@ export async function exportLocalDataToExcel(
 
 			rawData[colName] = items;
 			rawDocCounts[colName] = items.length;
-			// Danh mục gốc (Khách hàng, Sản phẩm, Nhà cung cấp) luôn xuất đủ cùng tenant
-			// để mọi đơn hàng/giao dịch trong khoảng ngày đều có bản ghi liên kết tương ứng trong workbook.
+			// Danh mục gốc (Khách hàng, Sản phẩm, Nhà cung cấp) nạp đủ ở đây làm dữ liệu gốc,
+			// rồi lọc lại theo ngày/phát sinh ở bước sau trước khi format; matcher khớp ID vẫn dùng rawData đầy đủ nên không mất ID.
 			localData[colName] = MASTER_CATALOG_COLLECTIONS.has(colName)
 				? items
 				: filterByDate(items, startTS, endTS);
@@ -583,13 +622,11 @@ export async function exportLocalDataToExcel(
 	const resolveCustomer = createCustomerMatcher(rawData.customers || []);
 	const resolveProduct = createProductMatcher(rawData.products || []);
 
-	// 2. Định dạng từng bảng theo chuẩn khóa
+	const referencedCustomerIds = new Set<string>();
+	const referencedProductIds = new Set<string>();
+	const referencedSupplierIds = new Set<string>();
 
-	// KHÁCH HÀNG
-	const customersFormatted = formatCustomerRowsForExcel(localData.customers);
-
-	// SẢN PHẨM
-	const productsFormatted = formatProductRowsForExcel(localData.products);
+	// 2. Định dạng các bảng giao dịch trước để thu thập tập ID danh mục có phát sinh trong khoảng ngày
 
 	// ĐƠN HÀNG & CHI TIẾT ĐƠN HÀNG
 	let ordersUnmatchedCount = 0;
@@ -630,6 +667,7 @@ export async function exportLocalDataToExcel(
 			customerPhone: o.customerPhone
 		});
 		if (!custMatch.customerId) ordersUnmatchedCount++;
+		else referencedCustomerIds.add(custMatch.customerId);
 
 		const rawBizName = (o.customerBusinessName || '').trim();
 		const custName = (o.customerName || '').trim();
@@ -684,6 +722,7 @@ export async function exportLocalDataToExcel(
 					name: prodName
 				});
 				if (!prodMatch.productId) orderItemsUnmatchedCount++;
+				else referencedProductIds.add(prodMatch.productId);
 
 				const matchedProd = prodMatch.product || {};
 				const excluded = isExcludedFromProfit(prodName, rawItem.excludeProfit || matchedProd.excludeProfit);
@@ -748,6 +787,7 @@ export async function exportLocalDataToExcel(
 			customerPhone: d.customerPhone
 		});
 		if (!custMatch.customerId) debtsUnmatchedCount++;
+		else referencedCustomerIds.add(custMatch.customerId);
 
 		const debtTypeLabel =
 			d.type === 'debt_increase'
@@ -785,6 +825,7 @@ export async function exportLocalDataToExcel(
 			customerPhone: pay.customerPhone
 		});
 		if (!custMatch.customerId) paymentsUnmatchedCount++;
+		else referencedCustomerIds.add(custMatch.customerId);
 
 		const rawMethod = String(pay.paymentMethod || pay.method || '').trim();
 		const methodDisplay =
@@ -812,36 +853,12 @@ export async function exportLocalDataToExcel(
 		};
 	});
 
-	// NHÀ CUNG CẤP (suppliers)
-	const suppliersFormatted = (localData.suppliers || []).map((s, idx) => ({
-		'STT': idx + 1,
-		'ID nhà cung cấp': s.id ? String(s.id) : '',
-		'Tên': s.name || '',
-		'Số điện thoại': formatPhoneForExcel(s.phone),
-		'Địa chỉ': s.address || '',
-		'Nhóm': s.category || '',
-		'Mã số thuế': s.taxCode || '',
-		'Ngân hàng': s.bankName || '',
-		'Số tài khoản': s.bankAccount || '',
-		'Chủ tài khoản': s.bankHolder || s.accountHolder || '',
-		'Ghi chú': s.note || '',
-		'Dư nợ hiện tại': Number(s.totalDebt ?? 0)
-	}));
-
-	// DƯ NỢ NCC (tổng hợp từ suppliers)
-	const supplierDebtSummaryFormatted = (localData.suppliers || []).map((s, idx) => ({
-		'STT': idx + 1,
-		'ID nhà cung cấp': s.id ? String(s.id) : '',
-		'Tên nhà cung cấp': s.name || '',
-		'Số điện thoại': formatPhoneForExcel(s.phone),
-		'Dư nợ hiện tại': Number(s.totalDebt ?? 0)
-	}));
-
 	// CÔNG NỢ NCC (sổ phát sinh supplier_debts)
 	let supplierDebtsUnmatchedCount = 0;
 	const supplierDebtsFormatted = (localData.supplier_debts || []).map((sd, idx) => {
-		const supId = sd.supplierId ? String(sd.supplierId) : '';
+		const supId = sd.supplierId ? String(sd.supplierId).trim() : '';
 		if (!supId) supplierDebtsUnmatchedCount++;
+		else referencedSupplierIds.add(supId);
 		const sdType =
 			sd.type === 'debt_increase'
 				? 'debt_increase - Tăng nợ (Nhập hàng)'
@@ -871,8 +888,9 @@ export async function exportLocalDataToExcel(
 	for (let idx = 0; idx < (localData.purchase_orders || []).length; idx++) {
 		const po = localData.purchase_orders[idx];
 		const poIdStr = po.id ? String(po.id) : '';
-		const supIdStr = po.supplierId ? String(po.supplierId) : '';
+		const supIdStr = po.supplierId ? String(po.supplierId).trim() : '';
 		if (!supIdStr) purchaseOrdersUnmatchedCount++;
+		else referencedSupplierIds.add(supIdStr);
 
 		const totalAmt = Number(po.totalAmount ?? 0);
 		const paidAmt = Number(po.paidAmount ?? 0);
@@ -906,6 +924,7 @@ export async function exportLocalDataToExcel(
 					name: itemName
 				});
 				if (!prodMatch.productId) purchaseOrderItemsUnmatchedCount++;
+				else referencedProductIds.add(prodMatch.productId);
 
 				const qty = Number(rawItem.qty ?? 0);
 				const priceImport = Number(rawItem.priceImport ?? rawItem.price ?? 0);
@@ -936,6 +955,7 @@ export async function exportLocalDataToExcel(
 			name: log.productName
 		});
 		if (!prodMatch.productId) inventoryLogsUnmatchedCount++;
+		else referencedProductIds.add(prodMatch.productId);
 
 		const typeLabel =
 			log.type === 'import' || log.type === 'in'
@@ -977,6 +997,7 @@ export async function exportLocalDataToExcel(
 			customerPhone: chk.customerPhone
 		});
 		if (!custMatch.customerId) checkinsUnmatchedCount++;
+		else referencedCustomerIds.add(custMatch.customerId);
 
 		return {
 			'STT': idx + 1,
@@ -1004,7 +1025,10 @@ export async function exportLocalDataToExcel(
 					customerPhone: att.customerPhone
 				})
 			: { customerId: '', status: '', customer: null };
-		if (isCustomerType && !custMatch.customerId) attendanceUnmatchedCount++;
+		if (isCustomerType) {
+			if (!custMatch.customerId) attendanceUnmatchedCount++;
+			else referencedCustomerIds.add(custMatch.customerId);
+		}
 
 		const attTypeLabel =
 			att.type === 'customer'
@@ -1043,6 +1067,42 @@ export async function exportLocalDataToExcel(
 			'Ghi chú': att.note || ''
 		};
 	});
+
+	// Lọc 3 danh mục gốc theo khoảng ngày (tạo trong khoảng, có phát sinh trong khoảng, hoặc thiếu/lỗi createdAt)
+	localData.customers = filterCatalogByDateOrRefs(rawData.customers || [], startTS, endTS, referencedCustomerIds);
+	localData.products = filterCatalogByDateOrRefs(rawData.products || [], startTS, endTS, referencedProductIds);
+	localData.suppliers = filterCatalogByDateOrRefs(rawData.suppliers || [], startTS, endTS, referencedSupplierIds);
+
+	// KHÁCH HÀNG
+	const customersFormatted = formatCustomerRowsForExcel(localData.customers);
+
+	// SẢN PHẨM
+	const productsFormatted = formatProductRowsForExcel(localData.products);
+
+	// NHÀ CUNG CẤP (suppliers)
+	const suppliersFormatted = (localData.suppliers || []).map((s, idx) => ({
+		'STT': idx + 1,
+		'ID nhà cung cấp': s.id ? String(s.id) : '',
+		'Tên': s.name || '',
+		'Số điện thoại': formatPhoneForExcel(s.phone),
+		'Địa chỉ': s.address || '',
+		'Nhóm': s.category || '',
+		'Mã số thuế': s.taxCode || '',
+		'Ngân hàng': s.bankName || '',
+		'Số tài khoản': s.bankAccount || '',
+		'Chủ tài khoản': s.bankHolder || s.accountHolder || '',
+		'Ghi chú': s.note || '',
+		'Dư nợ hiện tại': Number(s.totalDebt ?? 0)
+	}));
+
+	// DƯ NỢ NCC (tổng hợp từ suppliers đã lọc)
+	const supplierDebtSummaryFormatted = (localData.suppliers || []).map((s, idx) => ({
+		'STT': idx + 1,
+		'ID nhà cung cấp': s.id ? String(s.id) : '',
+		'Tên nhà cung cấp': s.name || '',
+		'Số điện thoại': formatPhoneForExcel(s.phone),
+		'Dư nợ hiện tại': Number(s.totalDebt ?? 0)
+	}));
 
 	// ĐỐI SOÁT
 	const failedSet = new Set(failedCollections);

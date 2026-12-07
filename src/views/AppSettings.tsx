@@ -583,7 +583,7 @@ const AppSettings = () => {
 								<div className="flex-1">
 									<h4 className="font-bold text-slate-800 dark:text-white mb-2">Tải dữ liệu phân tích Excel</h4>
 									<p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-										Hệ thống sẽ lọc dữ liệu (Đơn hàng, Khách hàng, Sản phẩm, Tồn kho, Công nợ, Đơn nhập hàng, Check-in,...) theo khoảng thời gian bạn chọn và xuất file Excel nhiều sheet đầy đủ.
+										Hệ thống sẽ lọc các bảng giao dịch (Đơn hàng, Công nợ, Thu tiền, Tồn kho, Đơn nhập, Check-in, Chấm công) theo khoảng thời gian bạn chọn; danh mục gốc (Khách hàng, Sản phẩm, Nhà cung cấp) chỉ gồm bản ghi được tạo trong khoảng hoặc có phát sinh giao dịch trong khoảng.
 									</p>
 								</div>
 								<button

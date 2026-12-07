@@ -909,8 +909,7 @@ const AdminSettings = () => {
 										<div className="flex-1">
 											<h4 className="font-bold text-slate-800 dark:text-white mb-2">Tải dữ liệu nâng cao</h4>
 											<p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-												Hệ thống sẽ lọc dữ liệu (Đơn hàng, Công nợ, Checkin) theo khoảng thời gian bạn chọn và tạo file Excel trực tiếp.
-												Hành động này giúp báo cáo gọn nhẹ và xử lý nhanh hơn. (Yêu cầu tài khoản PRO)
+												Hệ thống sẽ lọc các bảng giao dịch (Đơn hàng, Công nợ, Thu tiền, Tồn kho, Đơn nhập, Check-in, Chấm công) theo khoảng thời gian bạn chọn; danh mục gốc (Khách hàng, Sản phẩm, Nhà cung cấp) chỉ gồm bản ghi được tạo trong khoảng hoặc có phát sinh giao dịch trong khoảng. (Yêu cầu tài khoản PRO)
 											</p>
 										</div>
 										<button

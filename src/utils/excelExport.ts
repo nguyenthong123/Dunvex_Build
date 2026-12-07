@@ -294,7 +294,7 @@ export function formatCustomerDebtSummaryRowsForExcel(rows: any[]): Record<strin
 
 interface CustomerMatchResult {
 	customerId: string;
-	status: 'Đã khớp' | 'Trùng tên' | 'Khách vãng lai' | 'Không tìm thấy';
+	status: 'Đã khớp' | 'Trùng tên' | 'Khách vãng lai' | 'Không tìm thấy' | 'Không tìm thấy (bản ghi gốc đã xoá)';
 	customer: any | null;
 }
 
@@ -344,6 +344,9 @@ function createCustomerMatcher(customers: any[]) {
 			if (exact) {
 				return { customerId: String(exact.id), status: 'Đã khớp', customer: exact };
 			}
+			// §2.5(c): Khi dòng CÓ ID mà ID không còn trong danh mục (đã xoá), KHÔNG fallback sang SĐT/tên
+			// để tránh nối nhầm sang khách khác; giữ nguyên ID gốc ở cột 'ID khách hàng gốc'.
+			return { customerId: '', status: 'Không tìm thấy (bản ghi gốc đã xoá)', customer: null };
 		}
 
 		const rawName = input.customerName ? String(input.customerName) : '';
@@ -396,7 +399,7 @@ function createCustomerMatcher(customers: any[]) {
 interface ProductMatchResult {
 	productId: string;
 	suggestedProductId?: string;
-	status: 'Đã khớp' | 'Cần xác nhận SKU' | 'Trùng sản phẩm' | 'Không tìm thấy';
+	status: 'Đã khớp' | 'Cần xác nhận SKU' | 'Trùng sản phẩm' | 'Không tìm thấy' | 'Không tìm thấy (bản ghi gốc đã xoá)';
 	product: any | null;
 }
 
@@ -435,11 +438,15 @@ function createProductMatcher(products: any[]) {
 			.map((v) => (v !== undefined && v !== null ? String(v).trim() : ''))
 			.filter(Boolean);
 
-		for (const cid of candidateIds) {
-			const exact = byId.get(cid);
-			if (exact) {
-				return { productId: String(exact.id), status: 'Đã khớp', product: exact };
+		if (candidateIds.length > 0) {
+			for (const cid of candidateIds) {
+				const exact = byId.get(cid);
+				if (exact) {
+					return { productId: String(exact.id), status: 'Đã khớp', product: exact };
+				}
 			}
+			// §2.5(c): Khi dòng CÓ productId/id mà không còn trong danh mục (đã xoá), KHÔNG fallback sang SKU/tên.
+			return { productId: '', status: 'Không tìm thấy (bản ghi gốc đã xoá)', product: null };
 		}
 
 		const skuKey = String(input.sku || '').trim().toLowerCase();
@@ -464,6 +471,176 @@ function createProductMatcher(products: any[]) {
 
 		return { productId: '', status: 'Không tìm thấy', product: null };
 	};
+}
+
+function pickMostFrequent<T>(entries: Array<{ value: T; ts: number }>): T | undefined {
+	const counts = new Map<string, { value: T; count: number; maxTs: number }>();
+	for (const entry of entries) {
+		if (entry.value === null || entry.value === undefined || entry.value === '') continue;
+		const key = String(entry.value).trim();
+		if (!key) continue;
+		const prev = counts.get(key);
+		if (prev) {
+			prev.count += 1;
+			if (entry.ts > prev.maxTs) {
+				prev.maxTs = entry.ts;
+				prev.value = entry.value;
+			}
+		} else {
+			counts.set(key, { value: entry.value, count: 1, maxTs: entry.ts });
+		}
+	}
+	let best: { value: T; count: number; maxTs: number } | undefined;
+	for (const item of counts.values()) {
+		if (!best || item.count > best.count || (item.count === best.count && item.maxTs > best.maxTs)) {
+			best = item;
+		}
+	}
+	return best?.value;
+}
+
+function recoverDeletedCustomers(
+	rawCustomers: any[],
+	orders: any[],
+	debts: any[],
+	payments: any[]
+): any[] {
+	// §2.5(d) Giới hạn đã biết: dòng nợ (debts) của khách đã xoá đã bị xoá theo lúc xoá khách
+	// nên KHÔNG khôi phục được lịch sử nợ của họ từ sổ nợ — khách khôi phục có nợ sổ = 0;
+	// số dư đầu kỳ (nếu cần) phải lấy từ 'Còn nợ' trên các đơn còn lại hoặc rà tay.
+	const existingIds = new Set((rawCustomers || []).filter((c) => c?.id).map((c) => String(c.id).trim()));
+	const grouped = new Map<string, { names: Array<{ value: string; ts: number }>; phones: Array<{ value: unknown; ts: number }>; minTs: number }>();
+
+	const collect = (rawId: unknown, name: unknown, phone: unknown, rawDate: unknown) => {
+		const id = rawId ? String(rawId).trim() : '';
+		if (!id || id.startsWith('guest_') || existingIds.has(id)) return;
+		const d = parseExportDate(rawDate);
+		const ts = d ? d.getTime() : 0;
+		let bucket = grouped.get(id);
+		if (!bucket) {
+			bucket = { names: [], phones: [], minTs: Infinity };
+			grouped.set(id, bucket);
+		}
+		if (name && String(name).trim()) bucket.names.push({ value: String(name).trim(), ts });
+		if (phone !== undefined && phone !== null && String(phone).trim() !== '') bucket.phones.push({ value: phone, ts });
+		if (d && ts < bucket.minTs) bucket.minTs = ts;
+	};
+
+	for (const o of orders || []) collect(o?.customerId, o?.customerName, o?.customerPhone, o?.orderDate || o?.createdAt);
+	for (const d of debts || []) collect(d?.customerId, d?.customerName, d?.customerPhone, d?.createdAt);
+	for (const p of payments || []) collect(p?.customerId, p?.customerName, p?.customerPhone, p?.date || p?.createdAt);
+
+	const recovered: any[] = [];
+	for (const [id, bucket] of grouped.entries()) {
+		recovered.push({
+			id,
+			name: pickMostFrequent(bucket.names) || '',
+			phone: pickMostFrequent(bucket.phones) ?? '',
+			debt: 0,
+			status: 'Khôi phục từ giao dịch (bản ghi gốc đã xoá)',
+			createdAt: bucket.minTs < Infinity ? new Date(bucket.minTs).toISOString() : ''
+		});
+	}
+	return recovered;
+}
+
+function recoverDeletedProducts(
+	rawProducts: any[],
+	orders: any[],
+	purchaseOrders: any[],
+	inventoryLogs: any[]
+): any[] {
+	const existingIds = new Set((rawProducts || []).filter((p) => p?.id).map((p) => String(p.id).trim()));
+	type ProdBucket = {
+		names: Array<{ value: string; ts: number }>;
+		skus: Array<{ value: string; ts: number }>;
+		units: Array<{ value: string; ts: number }>;
+		specs: Array<{ value: string; ts: number }>;
+		priceSells: Array<{ value: number; ts: number }>;
+		priceImports: Array<{ value: number; ts: number }>;
+		minTs: number;
+	};
+	const grouped = new Map<string, ProdBucket>();
+
+	const ensureBucket = (id: string): ProdBucket => {
+		let b = grouped.get(id);
+		if (!b) {
+			b = { names: [], skus: [], units: [], specs: [], priceSells: [], priceImports: [], minTs: Infinity };
+			grouped.set(id, b);
+		}
+		return b;
+	};
+
+	for (const o of orders || []) {
+		const d = parseExportDate(o?.orderDate || o?.createdAt);
+		const ts = d ? d.getTime() : 0;
+		for (const item of Array.isArray(o?.items) ? o.items : []) {
+			if (!item || typeof item !== 'object') continue;
+			const id = item.productId ? String(item.productId).trim() : '';
+			if (!id || existingIds.has(id)) continue;
+			const b = ensureBucket(id);
+			if (d && ts < b.minTs) b.minTs = ts;
+			const name = String(item.name || item.productName || '').trim();
+			const sku = String(item.sku || item.product_code || '').trim();
+			const unit = String(item.unit || '').trim();
+			const spec = String(item.specification || '').trim();
+			const sell = item.price !== undefined ? Number(item.price) : (item.priceSell !== undefined ? Number(item.priceSell) : NaN);
+			const buy = item.buyPrice !== undefined && item.buyPrice !== null ? Number(item.buyPrice) : NaN;
+			if (name) b.names.push({ value: name, ts });
+			if (sku) b.skus.push({ value: sku, ts });
+			if (unit) b.units.push({ value: unit, ts });
+			if (spec) b.specs.push({ value: spec, ts });
+			if (Number.isFinite(sell)) b.priceSells.push({ value: sell, ts });
+			if (Number.isFinite(buy)) b.priceImports.push({ value: buy, ts });
+		}
+	}
+
+	for (const po of purchaseOrders || []) {
+		const d = parseExportDate(po?.orderDate || po?.createdAt);
+		const ts = d ? d.getTime() : 0;
+		for (const item of Array.isArray(po?.items) ? po.items : []) {
+			if (!item || typeof item !== 'object') continue;
+			const id = item.productId ? String(item.productId).trim() : '';
+			if (!id || existingIds.has(id)) continue;
+			const b = ensureBucket(id);
+			if (d && ts < b.minTs) b.minTs = ts;
+			const name = String(item.name || item.productName || '').trim();
+			const sku = String(item.sku || item.product_code || '').trim();
+			const buy = item.priceImport !== undefined ? Number(item.priceImport) : (item.price !== undefined ? Number(item.price) : NaN);
+			if (name) b.names.push({ value: name, ts });
+			if (sku) b.skus.push({ value: sku, ts });
+			if (Number.isFinite(buy)) b.priceImports.push({ value: buy, ts });
+		}
+	}
+
+	for (const log of inventoryLogs || []) {
+		const id = log?.productId ? String(log.productId).trim() : '';
+		if (!id || existingIds.has(id)) continue;
+		const d = parseExportDate(log?.createdAt);
+		const ts = d ? d.getTime() : 0;
+		const b = ensureBucket(id);
+		if (d && ts < b.minTs) b.minTs = ts;
+		const name = String(log.productName || '').trim();
+		const sku = String(log.sku || log.product_code || '').trim();
+		if (name) b.names.push({ value: name, ts });
+		if (sku) b.skus.push({ value: sku, ts });
+	}
+
+	const recovered: any[] = [];
+	for (const [id, b] of grouped.entries()) {
+		recovered.push({
+			id,
+			name: pickMostFrequent(b.names) || '',
+			sku: pickMostFrequent(b.skus) || '',
+			unit: pickMostFrequent(b.units) || '',
+			specification: pickMostFrequent(b.specs) || '',
+			priceSell: pickMostFrequent(b.priceSells) ?? 0,
+			priceImport: pickMostFrequent(b.priceImports) ?? 0,
+			status: 'Khôi phục từ giao dịch (bản ghi gốc đã xoá)',
+			createdAt: b.minTs < Infinity ? new Date(b.minTs).toISOString() : ''
+		});
+	}
+	return recovered;
 }
 
 /**
@@ -629,6 +806,28 @@ export async function exportLocalDataToExcel(
 	// ĐƠN HÀNG & CHI TIẾT ĐƠN HÀNG
 	let ordersUnmatchedCount = 0;
 	let orderItemsUnmatchedCount = 0;
+	const unmatchedManualRows: Record<string, any>[] = [];
+
+	const debtIncreaseByOrderId = new Map<string, number>();
+	let totalDebtIncrease = 0;
+	let totalDebtPayment = 0;
+	let totalDebtAdjustment = 0;
+	for (const d of localData.debts || []) {
+		const amt = Number(d?.amount ?? d?.totalDebt ?? d?.debt ?? 0);
+		if (d?.type === 'debt_increase') {
+			totalDebtIncrease += amt;
+			if (d.orderId) {
+				const oid = String(d.orderId).replace(/^#/, '').trim();
+				if (oid) {
+					debtIncreaseByOrderId.set(oid, (debtIncreaseByOrderId.get(oid) || 0) + amt);
+				}
+			}
+		} else if (d?.type === 'payment') {
+			totalDebtPayment += amt;
+		} else {
+			totalDebtAdjustment += amt;
+		}
+	}
 
 	let overheadRate = 8.5;
 	if (localData.orders && localData.orders.length > 0) {
@@ -664,7 +863,24 @@ export async function exportLocalDataToExcel(
 			customerName: o.customerName,
 			customerPhone: o.customerPhone
 		});
-		if (!custMatch.customerId) ordersUnmatchedCount++;
+		const orderIdStr = o.id ? String(o.id) : '';
+		const orderCodeStr = o.order_code || o.orderCode || '';
+		const orderDateVN = o.orderDate ? formatDateVN(o.orderDate) : (o.createdAt ? formatDateVN(o.createdAt) : '');
+		const orderDateISO = formatDateISO(o.orderDate || o.createdAt);
+
+		if (!custMatch.customerId) {
+			ordersUnmatchedCount++;
+			unmatchedManualRows.push({
+				'Sheet gốc': 'Đơn hàng',
+				'ID dòng': orderIdStr,
+				'ID đơn hàng': orderIdStr,
+				'Tên': o.customerName || '',
+				'SĐT / SKU': formatPhoneForExcel(o.customerPhone),
+				'Ngày': orderDateISO,
+				'Số tiền': totalAmt,
+				'Lý do': custMatch.status
+			});
+		}
 
 		const rawBizName = (o.customerBusinessName || '').trim();
 		const custName = (o.customerName || '').trim();
@@ -673,20 +889,26 @@ export async function exportLocalDataToExcel(
 				? (custMatch.customer?.businessName || '')
 				: (rawBizName || custMatch.customer?.businessName || '');
 
-		const orderIdStr = o.id ? String(o.id) : '';
-		const orderCodeStr = o.order_code || o.orderCode || '';
-		const orderDateVN = o.orderDate ? formatDateVN(o.orderDate) : (o.createdAt ? formatDateVN(o.createdAt) : '');
-		const orderDateISO = formatDateISO(o.orderDate || o.createdAt);
+		const paymentStatusLabel =
+			(totalAmt > 0 && paidAmt >= totalAmt) || o.isPaid
+				? 'Đã thanh toán'
+				: paidAmt > 0
+					? 'Thanh toán 1 phần'
+					: 'Chưa thanh toán';
+		const orderIdKey = orderIdStr.replace(/^#/, '').trim();
+		const orderDebtIncrease = orderIdKey ? (debtIncreaseByOrderId.get(orderIdKey) ?? 0) : 0;
 
 		ordersFormatted.push({
 			'STT': idx + 1,
 			'ID đơn hàng': orderIdStr,
 			'Mã đơn': orderCodeStr,
 			'ID khách hàng': custMatch.customerId,
+			'ID khách hàng gốc': o.customerId ? String(o.customerId).trim() : '',
 			'Trạng thái khớp khách': custMatch.status,
 			'Ngày đặt hàng': orderDateVN,
 			'Ngày đặt ISO': orderDateISO,
-			'Tên khách hàng': o.customerName || '',
+			'Tên khách hàng': custMatch.customer?.name || o.customerName || '',
+			'Tên gốc trong dòng': o.customerName || '',
 			'Tên cơ sở': resolvedBizName,
 			'Số điện thoại': formatPhoneForExcel(o.customerPhone || custMatch.customer?.phone),
 			'Địa chỉ giao': o.shippingAddress || o.customerAddress || '',
@@ -696,10 +918,11 @@ export async function exportLocalDataToExcel(
 			'Tổng thanh toán': totalAmt,
 			'Đã thanh toán': paidAmt,
 			'Còn nợ': remainingDebt,
+			'Tăng nợ theo sổ (đ)': orderDebtIncrease,
 			'Mã giảm giá': o.couponCode || '',
 			'ID chiết khấu': o.rebateId ? String(o.rebateId) : '',
 			'Tiền chiết khấu': Number(o.rebateAmount ?? 0),
-			'Trạng thái thanh toán': o.isPaid ? 'Đã thanh toán' : (paidAmt > 0 ? 'Thanh toán 1 phần' : 'Chưa thanh toán'),
+			'Trạng thái thanh toán': paymentStatusLabel,
 			'Trạng thái đơn': o.status || '',
 			'Trạng thái giao hàng': o.deliveryStatus || '',
 			'Ghi chú': o.note || '',
@@ -718,7 +941,21 @@ export async function exportLocalDataToExcel(
 					sku: rawSku,
 					name: prodName
 				});
-				if (!prodMatch.productId) orderItemsUnmatchedCount++;
+				const qty = Number(rawItem.qty ?? 0);
+				const priceSell = Number(rawItem.price !== undefined ? rawItem.price : (rawItem.priceSell ?? 0));
+				if (!prodMatch.productId) {
+					orderItemsUnmatchedCount++;
+					unmatchedManualRows.push({
+						'Sheet gốc': 'Chi tiết đơn hàng',
+						'ID dòng': rawItem.id ? String(rawItem.id) : '',
+						'ID đơn hàng': orderIdStr,
+						'Tên': prodName,
+						'SĐT / SKU': rawSku,
+						'Ngày': orderDateISO,
+						'Số tiền': priceSell * qty,
+						'Lý do': prodMatch.status
+					});
+				}
 
 				const matchedProd = prodMatch.product || {};
 				const excluded = isExcludedFromProfit(prodName, rawItem.excludeProfit || matchedProd.excludeProfit);
@@ -727,8 +964,6 @@ export async function exportLocalDataToExcel(
 						? Boolean(rawItem.applyOverheadCost)
 						: Boolean(matchedProd.applyOverheadCost);
 
-				const qty = Number(rawItem.qty ?? 0);
-				const priceSell = Number(rawItem.price !== undefined ? rawItem.price : (rawItem.priceSell ?? 0));
 				const buyPrice = Number(
 					rawItem.buyPrice !== undefined && rawItem.buyPrice !== null
 						? rawItem.buyPrice
@@ -752,13 +987,15 @@ export async function exportLocalDataToExcel(
 					'Mã đơn': orderCodeStr,
 					'ID khách hàng': custMatch.customerId,
 					'ID sản phẩm': prodMatch.productId,
+					'ID sản phẩm gốc': rawItem.productId ? String(rawItem.productId).trim() : (rawItem.id ? String(rawItem.id).trim() : ''),
 					'Trạng thái khớp sản phẩm': prodMatch.status,
 					'Mã SKU': rawSku || matchedProd.sku || matchedProd.product_code || '',
 					'Ngày đặt hàng': orderDateVN,
 					'Ngày đặt ISO': orderDateISO,
-					'Khách hàng': o.customerName || '',
+					'Khách hàng': custMatch.customer?.name || o.customerName || '',
 					'Tên cơ sở': resolvedBizName,
-					'Tên sản phẩm': prodName,
+					'Tên sản phẩm': prodMatch.product?.name || prodName,
+					'Tên gốc trong dòng': prodName,
 					'Quy cách': rawItem.specification || matchedProd.specification || '',
 					'Số lượng': qty,
 					'Đơn vị': rawItem.unit || matchedProd.unit || '',
@@ -782,7 +1019,19 @@ export async function exportLocalDataToExcel(
 			customerName: d.customerName,
 			customerPhone: d.customerPhone
 		});
-		if (!custMatch.customerId) debtsUnmatchedCount++;
+		if (!custMatch.customerId) {
+			debtsUnmatchedCount++;
+			unmatchedManualRows.push({
+				'Sheet gốc': 'Công nợ',
+				'ID dòng': d.id ? String(d.id) : '',
+				'ID đơn hàng': d.orderId ? String(d.orderId).replace(/^#/, '') : '',
+				'Tên': d.customerName || '',
+				'SĐT / SKU': formatPhoneForExcel(d.customerPhone),
+				'Ngày': formatDateISO(d.createdAt),
+				'Số tiền': Number(d.amount ?? d.totalDebt ?? d.debt ?? 0),
+				'Lý do': custMatch.status
+			});
+		}
 
 		const debtTypeLabel =
 			d.type === 'debt_increase'
@@ -797,8 +1046,10 @@ export async function exportLocalDataToExcel(
 			'STT': idx + 1,
 			'ID dòng': d.id ? String(d.id) : '',
 			'ID khách hàng': custMatch.customerId,
+			'ID khách hàng gốc': d.customerId ? String(d.customerId).trim() : '',
 			'Trạng thái khớp khách': custMatch.status,
-			'Tên khách hàng': d.customerName || '',
+			'Tên khách hàng': custMatch.customer?.name || d.customerName || '',
+			'Tên gốc trong dòng': d.customerName || '',
 			'Tên cơ sở': d.customerBusinessName || custMatch.customer?.businessName || '',
 			'Số điện thoại': formatPhoneForExcel(d.customerPhone || custMatch.customer?.phone),
 			'ID đơn hàng': d.orderId ? String(d.orderId).replace(/^#/, '') : '',
@@ -819,7 +1070,19 @@ export async function exportLocalDataToExcel(
 			customerName: pay.customerName,
 			customerPhone: pay.customerPhone
 		});
-		if (!custMatch.customerId) paymentsUnmatchedCount++;
+		if (!custMatch.customerId) {
+			paymentsUnmatchedCount++;
+			unmatchedManualRows.push({
+				'Sheet gốc': 'Lịch sử thu tiền',
+				'ID dòng': pay.id ? String(pay.id) : '',
+				'ID đơn hàng': pay.orderId ? String(pay.orderId).replace(/^#/, '') : '',
+				'Tên': pay.customerName || '',
+				'SĐT / SKU': formatPhoneForExcel(pay.customerPhone),
+				'Ngày': formatDateISO(pay.date || pay.createdAt),
+				'Số tiền': Number(pay.amount ?? 0),
+				'Lý do': custMatch.status
+			});
+		}
 
 		const rawMethod = String(pay.paymentMethod || pay.method || '').trim();
 		const methodDisplay =
@@ -833,8 +1096,10 @@ export async function exportLocalDataToExcel(
 			'STT': idx + 1,
 			'ID phiếu thu': pay.id ? String(pay.id) : '',
 			'ID khách hàng': custMatch.customerId,
+			'ID khách hàng gốc': pay.customerId ? String(pay.customerId).trim() : '',
 			'Trạng thái khớp khách': custMatch.status,
-			'Tên khách hàng': pay.customerName || '',
+			'Tên khách hàng': custMatch.customer?.name || pay.customerName || '',
+			'Tên gốc trong dòng': pay.customerName || '',
 			'Số điện thoại': formatPhoneForExcel(pay.customerPhone || custMatch.customer?.phone),
 			'Số tiền thu': Number(pay.amount ?? 0),
 			'Hình thức': methodDisplay,
@@ -917,22 +1182,35 @@ export async function exportLocalDataToExcel(
 					sku: rawSku,
 					name: itemName
 				});
-				if (!prodMatch.productId) purchaseOrderItemsUnmatchedCount++;
-
 				const qty = Number(rawItem.qty ?? 0);
 				const priceImport = Number(rawItem.priceImport ?? rawItem.price ?? 0);
+				const itemTotal = Number(rawItem.total ?? rawItem.amount ?? qty * priceImport);
+				if (!prodMatch.productId) {
+					purchaseOrderItemsUnmatchedCount++;
+					unmatchedManualRows.push({
+						'Sheet gốc': 'Chi tiết đơn nhập',
+						'ID dòng': rawItem.id ? String(rawItem.id) : poIdStr,
+						'ID đơn hàng': '',
+						'Tên': itemName,
+						'SĐT / SKU': rawSku,
+						'Ngày': formatDateISO(po.orderDate || po.createdAt),
+						'Số tiền': itemTotal,
+						'Lý do': prodMatch.status
+					});
+				}
 
 				purchaseOrderDetails.push({
 					'STT': poDetailIdx++,
 					'ID đơn nhập': poIdStr,
 					'ID nhà cung cấp': supIdStr,
 					'ID sản phẩm': prodMatch.productId,
+					'ID sản phẩm gốc': rawItem.productId ? String(rawItem.productId).trim() : (rawItem.id ? String(rawItem.id).trim() : ''),
 					'Trạng thái khớp sản phẩm': prodMatch.status,
 					'Tên sản phẩm': itemName,
 					'Mã SKU': rawSku || prodMatch.product?.sku || prodMatch.product?.product_code || '',
 					'Số lượng': qty,
 					'Đơn giá nhập': priceImport,
-					'Thành tiền': Number(rawItem.total ?? rawItem.amount ?? qty * priceImport)
+					'Thành tiền': itemTotal
 				});
 			}
 		}
@@ -947,7 +1225,19 @@ export async function exportLocalDataToExcel(
 			sku: rawSku,
 			name: log.productName
 		});
-		if (!prodMatch.productId) inventoryLogsUnmatchedCount++;
+		if (!prodMatch.productId) {
+			inventoryLogsUnmatchedCount++;
+			unmatchedManualRows.push({
+				'Sheet gốc': 'Tồn kho',
+				'ID dòng': log.id ? String(log.id) : '',
+				'ID đơn hàng': log.orderId ? String(log.orderId).replace(/^#/, '') : '',
+				'Tên': log.productName || '',
+				'SĐT / SKU': rawSku,
+				'Ngày': formatDateISO(log.createdAt),
+				'Số tiền': '',
+				'Lý do': prodMatch.status
+			});
+		}
 
 		const typeLabel =
 			log.type === 'import' || log.type === 'in'
@@ -964,10 +1254,12 @@ export async function exportLocalDataToExcel(
 			'STT': idx + 1,
 			'ID dòng': log.id ? String(log.id) : '',
 			'ID sản phẩm': prodMatch.productId,
+			'ID sản phẩm gốc': log.productId ? String(log.productId).trim() : '',
 			'Trạng thái khớp sản phẩm': prodMatch.status,
 			'ID sản phẩm kho nguồn': log.targetProductId ? String(log.targetProductId) : '',
 			'Mã SKU': rawSku || prodMatch.product?.sku || prodMatch.product?.product_code || '',
-			'Tên sản phẩm': log.productName || '',
+			'Tên sản phẩm': prodMatch.product?.name || log.productName || '',
+			'Tên gốc trong dòng': log.productName || '',
 			'Loại': typeLabel,
 			'Số lượng': Number(log.qty ?? log.change ?? 0),
 			'Tồn trước': log.previousStock !== undefined && log.previousStock !== null ? Number(log.previousStock) : '',
@@ -1056,9 +1348,28 @@ export async function exportLocalDataToExcel(
 		};
 	});
 
-	// Khách hàng & Sản phẩm: chỉ lọc theo ngày tạo (giữ bản ghi thiếu/lỗi createdAt); Nhà cung cấp: giữ theo ngày tạo hoặc có phát sinh trong khoảng
-	localData.customers = filterByDate(rawData.customers || [], startTS, endTS);
-	localData.products = filterByDate(rawData.products || [], startTS, endTS);
+	// Khách hàng & Sản phẩm: lọc theo ngày tạo, sau đó khôi phục bản ghi đã xoá từ giao dịch (luôn xuất, không lọc ngày).
+	// Nhà cung cấp: giữ theo ngày tạo hoặc có phát sinh trong khoảng.
+	const recoveredCustomers = recoverDeletedCustomers(
+		rawData.customers || [],
+		rawData.orders || [],
+		rawData.debts || [],
+		rawData.payments || []
+	);
+	const recoveredProducts = recoverDeletedProducts(
+		rawData.products || [],
+		rawData.orders || [],
+		rawData.purchase_orders || [],
+		rawData.inventory_logs || []
+	);
+	localData.customers = [
+		...filterByDate(rawData.customers || [], startTS, endTS),
+		...recoveredCustomers
+	];
+	localData.products = [
+		...filterByDate(rawData.products || [], startTS, endTS),
+		...recoveredProducts
+	];
 	localData.suppliers = filterCatalogByDateOrRefs(rawData.suppliers || [], startTS, endTS, referencedSupplierIds);
 
 	// KHÁCH HÀNG
@@ -1091,6 +1402,17 @@ export async function exportLocalDataToExcel(
 		'Số điện thoại': formatPhoneForExcel(s.phone),
 		'Dư nợ hiện tại': Number(s.totalDebt ?? 0)
 	}));
+
+	unmatchedManualRows.sort((a, b) => {
+		const sheetCmp = String(a['Sheet gốc']).localeCompare(String(b['Sheet gốc']), 'vi');
+		if (sheetCmp !== 0) return sheetCmp;
+		return String(a['Ngày']).localeCompare(String(b['Ngày']));
+	});
+
+	const totalOrderRemainingDebt = ordersFormatted.reduce((sum, r) => sum + Number(r['Còn nợ'] ?? 0), 0);
+	const netLedgerDebt = totalDebtIncrease - totalDebtPayment + totalDebtAdjustment;
+	const totalPaymentsSheet = (localData.payments || []).reduce((sum, pay) => sum + Number(pay?.amount ?? 0), 0);
+	const totalCustomerCurrentDebt = (localData.customers || []).reduce((sum, c) => sum + Number(c?.debt ?? 0), 0);
 
 	// ĐỐI SOÁT
 	const failedSet = new Set(failedCollections);
@@ -1185,6 +1507,76 @@ export async function exportLocalDataToExcel(
 			'Số dòng xuất': attendanceFormatted.length,
 			'Số dòng chưa khớp khóa': attendanceUnmatchedCount,
 			'Lỗi đọc': failedSet.has('attendance_logs') ? 'Có lỗi' : ''
+		},
+		{
+			'Collection': 'Khôi phục đã xoá — customers',
+			'Số document': '',
+			'Số dòng xuất': recoveredCustomers.length,
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': ''
+		},
+		{
+			'Collection': 'Khôi phục đã xoá — products',
+			'Số document': '',
+			'Số dòng xuất': recoveredProducts.length,
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': ''
+		},
+		{
+			'Collection': 'Đối soát tiền — Tổng Còn nợ đơn hàng',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': totalOrderRemainingDebt
+		},
+		{
+			'Collection': 'Đối soát tiền — Tổng debt_increase (sổ nợ)',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': totalDebtIncrease
+		},
+		{
+			'Collection': 'Đối soát tiền — Tổng payment (sổ nợ)',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': totalDebtPayment
+		},
+		{
+			'Collection': 'Đối soát tiền — Tổng adjustment (sổ nợ)',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': totalDebtAdjustment
+		},
+		{
+			'Collection': 'Đối soát tiền — Nợ ròng sổ nợ (tăng - trả + điều chỉnh)',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': netLedgerDebt
+		},
+		{
+			'Collection': 'Đối soát tiền — Tổng phiếu thu (Lịch sử thu tiền)',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': totalPaymentsSheet
+		},
+		{
+			'Collection': 'Đối soát tiền — Tổng Số dư công nợ hiện tại (Khách hàng)',
+			'Số document': '',
+			'Số dòng xuất': '',
+			'Số dòng chưa khớp khóa': '',
+			'Lỗi đọc': '',
+			'Số tiền (đ)': totalCustomerCurrentDebt
 		}
 	];
 
@@ -1199,10 +1591,10 @@ export async function exportLocalDataToExcel(
 			name: 'Đơn hàng',
 			data: ordersFormatted,
 			headers: [
-				'STT', 'ID đơn hàng', 'Mã đơn', 'ID khách hàng', 'Trạng thái khớp khách',
-				'Ngày đặt hàng', 'Ngày đặt ISO', 'Tên khách hàng', 'Tên cơ sở', 'Số điện thoại',
+				'STT', 'ID đơn hàng', 'Mã đơn', 'ID khách hàng', 'ID khách hàng gốc', 'Trạng thái khớp khách',
+				'Ngày đặt hàng', 'Ngày đặt ISO', 'Tên khách hàng', 'Tên gốc trong dòng', 'Tên cơ sở', 'Số điện thoại',
 				'Địa chỉ giao', 'Tổng tiền hàng', 'Giảm giá', 'Phí vận chuyển', 'Tổng thanh toán',
-				'Đã thanh toán', 'Còn nợ', 'Mã giảm giá', 'ID chiết khấu', 'Tiền chiết khấu',
+				'Đã thanh toán', 'Còn nợ', 'Tăng nợ theo sổ (đ)', 'Mã giảm giá', 'ID chiết khấu', 'Tiền chiết khấu',
 				'Trạng thái thanh toán', 'Trạng thái đơn', 'Trạng thái giao hàng', 'Ghi chú',
 				'ID người lập', 'Tên người lập'
 			],
@@ -1212,9 +1604,9 @@ export async function exportLocalDataToExcel(
 			name: 'Chi tiết đơn hàng',
 			data: orderDetails,
 			headers: [
-				'STT', 'ID đơn hàng', 'Mã đơn', 'ID khách hàng', 'ID sản phẩm',
+				'STT', 'ID đơn hàng', 'Mã đơn', 'ID khách hàng', 'ID sản phẩm', 'ID sản phẩm gốc',
 				'Trạng thái khớp sản phẩm', 'Mã SKU', 'Ngày đặt hàng', 'Ngày đặt ISO',
-				'Khách hàng', 'Tên cơ sở', 'Tên sản phẩm', 'Quy cách', 'Số lượng', 'Đơn vị',
+				'Khách hàng', 'Tên cơ sở', 'Tên sản phẩm', 'Tên gốc trong dòng', 'Quy cách', 'Số lượng', 'Đơn vị',
 				'Đơn giá bán', 'Thành tiền', 'Giá vốn', 'Lợi nhuận', 'Lợi nhuận/ĐV',
 				'Người tạo', 'Ghi chú dòng'
 			],
@@ -1224,7 +1616,7 @@ export async function exportLocalDataToExcel(
 			name: 'Công nợ',
 			data: debtsFormatted,
 			headers: [
-				'STT', 'ID dòng', 'ID khách hàng', 'Trạng thái khớp khách', 'Tên khách hàng',
+				'STT', 'ID dòng', 'ID khách hàng', 'ID khách hàng gốc', 'Trạng thái khớp khách', 'Tên khách hàng', 'Tên gốc trong dòng',
 				'Tên cơ sở', 'Số điện thoại', 'ID đơn hàng', 'ID phiếu thu', 'Loại',
 				'Số tiền', 'Ghi chú', 'Ngày', 'Ngày ISO'
 			],
@@ -1234,7 +1626,7 @@ export async function exportLocalDataToExcel(
 			name: 'Lịch sử thu tiền',
 			data: paymentsFormatted,
 			headers: [
-				'STT', 'ID phiếu thu', 'ID khách hàng', 'Trạng thái khớp khách', 'Tên khách hàng',
+				'STT', 'ID phiếu thu', 'ID khách hàng', 'ID khách hàng gốc', 'Trạng thái khớp khách', 'Tên khách hàng', 'Tên gốc trong dòng',
 				'Số điện thoại', 'Số tiền thu', 'Hình thức', 'ID đơn hàng', 'Ngày thu',
 				'Ngày thu ISO', 'Ghi chú', 'Tên người thu', 'Ảnh chứng từ'
 			],
@@ -1278,7 +1670,7 @@ export async function exportLocalDataToExcel(
 			name: 'Chi tiết đơn nhập',
 			data: purchaseOrderDetails,
 			headers: [
-				'STT', 'ID đơn nhập', 'ID nhà cung cấp', 'ID sản phẩm', 'Trạng thái khớp sản phẩm',
+				'STT', 'ID đơn nhập', 'ID nhà cung cấp', 'ID sản phẩm', 'ID sản phẩm gốc', 'Trạng thái khớp sản phẩm',
 				'Tên sản phẩm', 'Mã SKU', 'Số lượng', 'Đơn giá nhập', 'Thành tiền'
 			],
 			countInTotal: true
@@ -1287,8 +1679,8 @@ export async function exportLocalDataToExcel(
 			name: 'Tồn kho',
 			data: inventoryLogsFormatted,
 			headers: [
-				'STT', 'ID dòng', 'ID sản phẩm', 'Trạng thái khớp sản phẩm', 'ID sản phẩm kho nguồn',
-				'Mã SKU', 'Tên sản phẩm', 'Loại', 'Số lượng', 'Tồn trước', 'Tồn sau',
+				'STT', 'ID dòng', 'ID sản phẩm', 'ID sản phẩm gốc', 'Trạng thái khớp sản phẩm', 'ID sản phẩm kho nguồn',
+				'Mã SKU', 'Tên sản phẩm', 'Tên gốc trong dòng', 'Loại', 'Số lượng', 'Tồn trước', 'Tồn sau',
 				'Ghi chú', 'Người thực hiện', 'Ngày ISO', 'ID đơn hàng', 'ID đơn nhập'
 			],
 			countInTotal: true
@@ -1314,9 +1706,15 @@ export async function exportLocalDataToExcel(
 			countInTotal: true
 		},
 		{
+			name: 'Chưa khớp — xử lý tay',
+			data: unmatchedManualRows,
+			headers: ['Sheet gốc', 'ID dòng', 'ID đơn hàng', 'Tên', 'SĐT / SKU', 'Ngày', 'Số tiền', 'Lý do'],
+			countInTotal: false
+		},
+		{
 			name: 'Đối soát',
 			data: reconciliationFormatted,
-			headers: ['Collection', 'Số document', 'Số dòng xuất', 'Số dòng chưa khớp khóa', 'Lỗi đọc'],
+			headers: ['Collection', 'Số document', 'Số dòng xuất', 'Số dòng chưa khớp khóa', 'Lỗi đọc', 'Số tiền (đ)'],
 			countInTotal: false
 		}
 	];

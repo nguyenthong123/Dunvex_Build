@@ -622,8 +622,6 @@ export async function exportLocalDataToExcel(
 	const resolveCustomer = createCustomerMatcher(rawData.customers || []);
 	const resolveProduct = createProductMatcher(rawData.products || []);
 
-	const referencedCustomerIds = new Set<string>();
-	const referencedProductIds = new Set<string>();
 	const referencedSupplierIds = new Set<string>();
 
 	// 2. Định dạng các bảng giao dịch trước để thu thập tập ID danh mục có phát sinh trong khoảng ngày
@@ -667,7 +665,6 @@ export async function exportLocalDataToExcel(
 			customerPhone: o.customerPhone
 		});
 		if (!custMatch.customerId) ordersUnmatchedCount++;
-		else referencedCustomerIds.add(custMatch.customerId);
 
 		const rawBizName = (o.customerBusinessName || '').trim();
 		const custName = (o.customerName || '').trim();
@@ -722,7 +719,6 @@ export async function exportLocalDataToExcel(
 					name: prodName
 				});
 				if (!prodMatch.productId) orderItemsUnmatchedCount++;
-				else referencedProductIds.add(prodMatch.productId);
 
 				const matchedProd = prodMatch.product || {};
 				const excluded = isExcludedFromProfit(prodName, rawItem.excludeProfit || matchedProd.excludeProfit);
@@ -787,7 +783,6 @@ export async function exportLocalDataToExcel(
 			customerPhone: d.customerPhone
 		});
 		if (!custMatch.customerId) debtsUnmatchedCount++;
-		else referencedCustomerIds.add(custMatch.customerId);
 
 		const debtTypeLabel =
 			d.type === 'debt_increase'
@@ -825,7 +820,6 @@ export async function exportLocalDataToExcel(
 			customerPhone: pay.customerPhone
 		});
 		if (!custMatch.customerId) paymentsUnmatchedCount++;
-		else referencedCustomerIds.add(custMatch.customerId);
 
 		const rawMethod = String(pay.paymentMethod || pay.method || '').trim();
 		const methodDisplay =
@@ -924,7 +918,6 @@ export async function exportLocalDataToExcel(
 					name: itemName
 				});
 				if (!prodMatch.productId) purchaseOrderItemsUnmatchedCount++;
-				else referencedProductIds.add(prodMatch.productId);
 
 				const qty = Number(rawItem.qty ?? 0);
 				const priceImport = Number(rawItem.priceImport ?? rawItem.price ?? 0);
@@ -955,7 +948,6 @@ export async function exportLocalDataToExcel(
 			name: log.productName
 		});
 		if (!prodMatch.productId) inventoryLogsUnmatchedCount++;
-		else referencedProductIds.add(prodMatch.productId);
 
 		const typeLabel =
 			log.type === 'import' || log.type === 'in'
@@ -997,7 +989,6 @@ export async function exportLocalDataToExcel(
 			customerPhone: chk.customerPhone
 		});
 		if (!custMatch.customerId) checkinsUnmatchedCount++;
-		else referencedCustomerIds.add(custMatch.customerId);
 
 		return {
 			'STT': idx + 1,
@@ -1025,10 +1016,7 @@ export async function exportLocalDataToExcel(
 					customerPhone: att.customerPhone
 				})
 			: { customerId: '', status: '', customer: null };
-		if (isCustomerType) {
-			if (!custMatch.customerId) attendanceUnmatchedCount++;
-			else referencedCustomerIds.add(custMatch.customerId);
-		}
+		if (isCustomerType && !custMatch.customerId) attendanceUnmatchedCount++;
 
 		const attTypeLabel =
 			att.type === 'customer'
@@ -1068,9 +1056,9 @@ export async function exportLocalDataToExcel(
 		};
 	});
 
-	// Lọc 3 danh mục gốc theo khoảng ngày (tạo trong khoảng, có phát sinh trong khoảng, hoặc thiếu/lỗi createdAt)
-	localData.customers = filterCatalogByDateOrRefs(rawData.customers || [], startTS, endTS, referencedCustomerIds);
-	localData.products = filterCatalogByDateOrRefs(rawData.products || [], startTS, endTS, referencedProductIds);
+	// Khách hàng & Sản phẩm: chỉ lọc theo ngày tạo (giữ bản ghi thiếu/lỗi createdAt); Nhà cung cấp: giữ theo ngày tạo hoặc có phát sinh trong khoảng
+	localData.customers = filterByDate(rawData.customers || [], startTS, endTS);
+	localData.products = filterByDate(rawData.products || [], startTS, endTS);
 	localData.suppliers = filterCatalogByDateOrRefs(rawData.suppliers || [], startTS, endTS, referencedSupplierIds);
 
 	// KHÁCH HÀNG

@@ -611,10 +611,10 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     expect(orders[4]['ID khách hàng']).toBe('');
     expect(orders[4]['Trạng thái khớp khách']).toBe('Không tìm thấy');
 
-    // Theo R1: chỉ khách có phát sinh khớp (DH101, DH102) được giữ; khách trùng tên không khớp (dupCust1Id, dupCust2Id) bị loại
+    // Khách hàng chỉ lọc theo ngày tạo: các khách tạo trước startDate đều bị loại khỏi sheet Khách hàng dù có đơn hàng trong khoảng
     const customerIdsInSheet = new Set(readSheetRows(parsedWb, 'Khách hàng').map((r) => r['ID khách hàng']));
-    expect(customerIdsInSheet.has(oldCustId)).toBe(true);
-    expect(customerIdsInSheet.has(uniquePhoneCustId)).toBe(true);
+    expect(customerIdsInSheet.has(oldCustId)).toBe(false);
+    expect(customerIdsInSheet.has(uniquePhoneCustId)).toBe(false);
     expect(customerIdsInSheet.has(dupCust1Id)).toBe(false);
     expect(customerIdsInSheet.has(dupCust2Id)).toBe(false);
   });
@@ -637,7 +637,7 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     expect(readSheetRows(parsedWb, 'Đơn hàng')).toHaveLength(0);
   });
 
-  it('should include referenced customers and products in the same workbook even when created before startDate, while keeping date filter for orders', async () => {
+  it('should exclude customers and products created before startDate from master sheets even when referenced by in-range orders, while still matching order IDs', async () => {
     const oldCustId = 'cust_BeforeRange_FullId_001';
     const oldProdId = 'prod_BeforeRange_FullId_002';
 
@@ -717,24 +717,25 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     expect(orderRows[0]['Mã đơn']).toBe('DH_IN_01');
     expect(orderRows[0]['ID khách hàng']).toBe(oldCustId);
 
-    // Danh mục khách hàng & sản phẩm trong cùng workbook phải có bản ghi khớp với khóa tham chiếu
+    // Khách hàng & sản phẩm chỉ lọc theo ngày tạo nên bản ghi tạo trước startDate bị loại khỏi sheet danh mục,
+    // nhưng đơn hàng & chi tiết đơn hàng trong khoảng vẫn khớp đúng ID qua matcher từ rawData
     const customerIdsInSheet = new Set(customerRows.map((r) => r['ID khách hàng']).filter(Boolean));
     const productIdsInSheet = new Set(productRows.map((r) => r['ID sản phẩm']).filter(Boolean));
 
-    expect(customerIdsInSheet.has(oldCustId)).toBe(true);
-    expect(productIdsInSheet.has(oldProdId)).toBe(true);
+    expect(customerIdsInSheet.has(oldCustId)).toBe(false);
+    expect(productIdsInSheet.has(oldProdId)).toBe(false);
 
     for (const row of orderRows) {
       if (row['ID khách hàng']) {
-        expect(customerIdsInSheet.has(row['ID khách hàng'])).toBe(true);
+        expect(customerIdsInSheet.has(row['ID khách hàng'])).toBe(false);
       }
     }
     expect(orderDetailRows).toHaveLength(1);
     expect(orderDetailRows[0]['ID sản phẩm']).toBe(oldProdId);
-    expect(productIdsInSheet.has(orderDetailRows[0]['ID sản phẩm'])).toBe(true);
+    expect(productIdsInSheet.has(orderDetailRows[0]['ID sản phẩm'])).toBe(false);
   });
 
-  it('should filter master catalogs by date range or in-range activity (R1-R5) and reconcile counts in serialized .xlsx', async () => {
+  it('should filter customers and products by createdAt only while keeping supplier activity filter, and reconcile counts in serialized .xlsx', async () => {
     const custAugNoTx = 'cust_Aug2026_NoTx_FullId_01';
     const custDecWithMarOrder = 'cust_Dec2025_MarOrder_FullId_02';
     const custFebNoTx = 'cust_Feb2026_NoTx_FullId_03';
@@ -892,33 +893,31 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     const xlsxBuffer = XLSX.write(result.workbook, { bookType: 'xlsx', type: 'buffer' });
     const parsedWb = XLSX.read(xlsxBuffer, { type: 'buffer' });
 
-    // 4.1 - 4.4: Khách hàng
+    // Khách hàng: chỉ lọc theo createdAt (thiếu createdAt vẫn giữ)
     const customerRows = readSheetRows(parsedWb, 'Khách hàng');
     const customerIds = new Set(customerRows.map((r) => r['ID khách hàng']));
-    expect(customerIds.has(custAugNoTx)).toBe(false);        // 4.1: tạo 08/2026, không phát sinh trong khoảng -> loại
-    expect(customerIds.has(custDecWithMarOrder)).toBe(true); // 4.2: tạo 12/2025, có đơn 03/2026 -> giữ
-    expect(customerIds.has(custFebNoTx)).toBe(true);         // 4.3: tạo 02/2026, không đơn -> giữ
-    expect(customerIds.has(custNoCreatedAt)).toBe(true);     // 4.4: thiếu createdAt -> giữ
-    expect(customerRows).toHaveLength(3);
+    expect(customerIds.has(custAugNoTx)).toBe(false);        // tạo 08/2026 -> loại
+    expect(customerIds.has(custDecWithMarOrder)).toBe(false); // tạo 12/2025, dù có đơn 03/2026 -> loại
+    expect(customerIds.has(custFebNoTx)).toBe(true);         // tạo 02/2026 -> giữ
+    expect(customerIds.has(custNoCreatedAt)).toBe(true);     // thiếu createdAt -> giữ
+    expect(customerRows).toHaveLength(2);
 
     const orderRows = readSheetRows(parsedWb, 'Đơn hàng');
     expect(orderRows).toHaveLength(1);
     expect(orderRows[0]['ID khách hàng']).toBe(custDecWithMarOrder);
     expect(orderRows[0]['Trạng thái khớp khách']).toBe('Đã khớp');
 
-    // 4.5: Sản phẩm + cột Ngày tạo / Ngày tạo ISO
+    // Sản phẩm: chỉ lọc theo createdAt (thiếu createdAt vẫn giữ) + có cột Ngày tạo / Ngày tạo ISO
     const productHeaders = readSheetHeaders(parsedWb, 'Sản phẩm');
     expect(productHeaders).toContain('Ngày tạo');
     expect(productHeaders).toContain('Ngày tạo ISO');
 
     const productRows = readSheetRows(parsedWb, 'Sản phẩm');
     const productById = Object.fromEntries(productRows.map((r) => [r['ID sản phẩm'], r]));
-    expect(productById[prodSepUnsold]).toBeUndefined();      // tạo 09/2026, chưa từng bán trong khoảng -> loại
-    expect(productById[prod2025SoldApr]).toBeDefined();      // tạo 2025, bán trong đơn tháng 03/2026 -> giữ
-    expect(productById[prod2025SoldApr]['Ngày tạo']).toBe('26/10/2026');
-    expect(productById[prod2025SoldApr]['Ngày tạo ISO']).toBe('2025-05-10');
+    expect(productById[prodSepUnsold]).toBeUndefined();      // tạo 09/2026 -> loại
+    expect(productById[prod2025SoldApr]).toBeUndefined();    // tạo 2025, dù bán trong đơn 03/2026 -> loại
     expect(productById[prodNoCreatedAt]).toBeDefined();      // thiếu createdAt -> giữ
-    expect(productRows).toHaveLength(2);
+    expect(productRows).toHaveLength(1);
 
     // 4.6 & R5: Nhà cung cấp & Dư nợ NCC
     const supplierRows = readSheetRows(parsedWb, 'Nhà cung cấp');
@@ -938,9 +937,9 @@ describe('Excel Data Export Suite (Full Key Integrity)', () => {
     const reconciliation = readSheetRows(parsedWb, 'Đối soát');
     const byCol = Object.fromEntries(reconciliation.map((r) => [r['Collection'], r]));
     expect(byCol['customers']['Số document']).toBe(4);
-    expect(byCol['customers']['Số dòng xuất']).toBe(3);
+    expect(byCol['customers']['Số dòng xuất']).toBe(2);
     expect(byCol['products']['Số document']).toBe(3);
-    expect(byCol['products']['Số dòng xuất']).toBe(2);
+    expect(byCol['products']['Số dòng xuất']).toBe(1);
     expect(byCol['suppliers']['Số document']).toBe(2);
     expect(byCol['suppliers']['Số dòng xuất']).toBe(1);
     expect(byCol['orders']['Số document']).toBe(2);

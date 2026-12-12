@@ -169,6 +169,9 @@ const Debts: React.FC = () => {
 		totalWaitedAll,
 		totalPaidAll,
 		totalUnpaidAll,
+		totalOverpaidAll,
+		registeredCount,
+		guestCount,
 		debtCounts,
 		getPageNumbers,
 	} = useDebtCalculations({
@@ -602,6 +605,9 @@ const Debts: React.FC = () => {
 						totalWaitedAll={totalWaitedAll}
 						totalPaidAll={totalPaidAll}
 						totalUnpaidAll={totalUnpaidAll}
+						totalOverpaidAll={totalOverpaidAll}
+						registeredCount={registeredCount}
+						guestCount={guestCount}
 						formatPrice={formatPrice}
 						customersWithDebtCount={
 							aggregatedData.filter((i) => i.currentDebt > 0).length

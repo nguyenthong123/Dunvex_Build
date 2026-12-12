@@ -381,7 +381,7 @@ const OrderList = () => {
 
 	// 📊 Status tab counts
 	const countsByStatus = useMemo(() => {
-		const res: Record<string, number> = { all: orders.length, 'Mới': 0, 'Đơn chốt': 0 };
+		const res: Record<string, number> = { all: orders.length, 'Mới': 0, 'Đơn chốt': 0, 'Đơn nháp': 0 };
 		orders.forEach(o => {
 			const s = o.status || 'Mới';
 			if (res[s] !== undefined) res[s]++;
@@ -398,6 +398,9 @@ const OrderList = () => {
 	// Stats - Only count "Đơn chốt" orders in current filtered list
 	const confirmedOrders = filteredOrders.filter(o => o.status === 'Đơn chốt');
 	const totalConfirmedCount = confirmedOrders.length;
+	const draftOrders = filteredOrders.filter(o => o.status === 'Đơn nháp');
+	const totalDraftCount = draftOrders.length;
+	const draftRevenue = draftOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
 	const totalProfit = isAdmin ? confirmedOrders.reduce((sum, o) => sum + (o.totalProfit || 0), 0) : 0;
 	const totalRevenue = confirmedOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
 
@@ -612,12 +615,14 @@ const OrderList = () => {
 						icon="receipt_long"
 						label={`Đơn chốt (${periodLabel})`}
 						value={totalConfirmedCount.toString()}
+						subtext={totalDraftCount > 0 ? `Đơn nháp: ${totalDraftCount} đơn (chưa tính)` : undefined}
 						color="bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400"
 					/>
 					<StatCard
 						icon="payments"
 						label={`Doanh thu (${periodLabel})`}
 						value={formatCompactPrice(totalRevenue)}
+						subtext={totalDraftCount > 0 ? `Đơn nháp: ${formatPrice(draftRevenue)} chưa tính vào doanh thu` : undefined}
 						color="bg-purple-50 dark:bg-purple-900/20 text-purple-600 dark:text-purple-400"
 					/>
 					{isAdmin && (
@@ -952,13 +957,16 @@ const OrderList = () => {
 	);
 };
 
-const StatCard = ({ icon, label, value, color }: any) => (
+const StatCard = ({ icon, label, value, color, subtext }: any) => (
 	<div className="bg-white dark:bg-slate-900 p-3 rounded-xl shadow-sm border border-slate-200 dark:border-slate-800 transition-colors duration-300">
 		<div className={`p-1.5 ${color} w-fit rounded-lg mb-1.5`}>
 			<span className="material-symbols-outlined text-base">{icon}</span>
 		</div>
 		<p className="text-slate-500 dark:text-slate-500 text-[9px] font-black uppercase tracking-widest truncate">{label}</p>
 		<h3 className="text-base font-black text-slate-900 dark:text-indigo-400 leading-none mt-0.5">{value}</h3>
+		{subtext && (
+			<p className="text-[10px] text-slate-400 dark:text-slate-500 font-medium mt-1 truncate" title={subtext}>{subtext}</p>
+		)}
 	</div>
 );
 

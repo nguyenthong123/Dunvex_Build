@@ -380,6 +380,28 @@ export function useDebtCalculations({
     [allEntitiesWithDebt],
   );
 
+  const totalOverpaidAll = useMemo(
+    () =>
+      allEntitiesWithDebt.reduce(
+        (sum: number, item: AggregatedRow) =>
+          sum + ((Number(item.currentDebt) || 0) < 0 ? Math.abs(Number(item.currentDebt)) : 0),
+        0,
+      ),
+    [allEntitiesWithDebt],
+  );
+
+  const { registeredCount, guestCount } = useMemo(() => {
+    let registered = 0;
+    let guest = 0;
+    allEntitiesWithDebt.forEach((item) => {
+      if (item.hasStatusOrders) {
+        if (item.isGuest) guest++;
+        else registered++;
+      }
+    });
+    return { registeredCount: registered, guestCount: guest };
+  }, [allEntitiesWithDebt]);
+
   // ── Pagination helpers ───────────────────────────────────
   const getPageNumbers = (): (number | string)[] => {
     const pages: (number | string)[] = [];
@@ -423,6 +445,9 @@ export function useDebtCalculations({
     totalWaitedAll,
     totalPaidAll,
     totalUnpaidAll,
+    totalOverpaidAll,
+    registeredCount,
+    guestCount,
     debtCounts,
     getPageNumbers,
   };

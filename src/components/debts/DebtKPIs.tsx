@@ -4,6 +4,9 @@ interface DebtKPIsProps {
 	totalWaitedAll: number;
 	totalPaidAll: number;
 	totalUnpaidAll: number;
+	totalOverpaidAll?: number;
+	registeredCount?: number;
+	guestCount?: number;
 	formatPrice: (price: number) => string;
 	customersWithDebtCount: number;
 }
@@ -12,6 +15,9 @@ export const DebtKPIs: React.FC<DebtKPIsProps> = ({
 	totalWaitedAll,
 	totalPaidAll,
 	totalUnpaidAll,
+	totalOverpaidAll = 0,
+	registeredCount = 0,
+	guestCount = 0,
 	formatPrice,
 	customersWithDebtCount
 }) => {
@@ -25,6 +31,11 @@ export const DebtKPIs: React.FC<DebtKPIsProps> = ({
 				<div className="relative z-10 flex flex-col">
 					<p className="text-slate-400 dark:text-slate-500 text-[8px] sm:text-[10px] font-black uppercase tracking-widest mb-1 leading-tight line-clamp-2">Tổng tiền nợ</p>
 					<p className="text-[#1A237E] dark:text-indigo-400 text-xs sm:text-2xl lg:text-3xl font-black tracking-tighter truncate" title={formatPrice(totalWaitedAll)}>{formatPrice(totalWaitedAll)}</p>
+					{(registeredCount > 0 || guestCount > 0) && (
+						<p className="hidden sm:block text-[10px] text-slate-400 dark:text-slate-500 font-medium mt-2 truncate" title={`${registeredCount} khách + ${guestCount} vãng lai/chưa gắn mã`}>
+							{registeredCount} khách + {guestCount} vãng lai/chưa gắn mã
+						</p>
+					)}
 				</div>
 			</div>
 
@@ -47,6 +58,11 @@ export const DebtKPIs: React.FC<DebtKPIsProps> = ({
 				<div className="relative z-10 flex flex-col">
 					<p className="text-slate-400 dark:text-slate-500 text-[8px] sm:text-[10px] font-black uppercase tracking-widest mb-1 leading-tight line-clamp-2">Tổng dư nợ chưa trả</p>
 					<p className="text-rose-600 text-xs sm:text-2xl lg:text-3xl font-black tracking-tighter truncate" title={formatPrice(totalUnpaidAll)}>{formatPrice(totalUnpaidAll)}</p>
+					{totalOverpaidAll > 0 && (
+						<p className="text-[10px] sm:text-xs text-slate-400 dark:text-slate-500 font-semibold mt-1 truncate" title={`Khách trả thừa: ${formatPrice(totalOverpaidAll)}`}>
+							Khách trả thừa: {formatPrice(totalOverpaidAll)}
+						</p>
+					)}
 					<div className="hidden sm:block bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 text-[8px] font-black uppercase px-2 py-1 rounded-full w-fit mt-2 animate-pulse">
 						{customersWithDebtCount} KH ĐANG NỢ
 					</div>

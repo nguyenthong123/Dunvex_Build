@@ -8,7 +8,6 @@ import { addDoc, serverTimestamp, doc, deleteDoc, where, writeBatch, limit, getD
 // 🔧 REFACTOR: Dùng hooks mới thay vì onSnapshot trực tiếp
 import { useProducts } from '../hooks/useProducts';
 import { useInventoryLogs } from '../hooks/useInventoryLogs';
-import { useInventoryPeriodReport } from '../hooks/useInventoryPeriodReport';
 import BulkImport from '../components/shared/BulkImport';
 import QRScanner from '../components/shared/QRScanner';
 import InventoryActionButtons from '../components/inventory/InventoryActionButtons';
@@ -17,7 +16,6 @@ import InventoryDetailModal from '../components/inventory/InventoryDetailModal';
 import InventoryDesktopTable from '../components/inventory/InventoryDesktopTable';
 import InventoryMobileGrid from '../components/inventory/InventoryMobileGrid';
 import InventoryLogsTable from '../components/inventory/InventoryLogsTable';
-import InventoryPeriodReportPanel from '../components/inventory/InventoryPeriodReportPanel';
 import { useOwner } from '../hooks/useOwner';
 import { useToast } from '../components/shared/Toast';
 import { getOptimizedImageUrl } from '../utils/validation';
@@ -62,11 +60,6 @@ const ProductList = () => {
 		ownerId: owner.ownerId,
 		enabled: !owner.loading && !!owner.ownerId,
 	});
-	const inventoryReport = useInventoryPeriodReport(owner.ownerId, !owner.loading && !!owner.ownerId);
-	const inventoryReportRows = useMemo(
-		() => new Map((inventoryReport.report?.rows || []).map((row) => [row.productId, row])),
-		[inventoryReport.report],
-	);
 
 	const [showAddForm, setShowAddForm] = useState(false);
 	const [showImport, setShowImport] = useState(false);
@@ -289,9 +282,8 @@ const ProductList = () => {
 
 
 	// SKU is descriptive only; stock and movement totals stay keyed to productId.
-	const getProductInventoryStats = (productId: string, _sku?: string) => {
-		const row = inventoryReportRows.get(productId);
-		return { import: row?.imported ?? null, export: row?.exported ?? null };
+	const getProductInventoryStats = (_productId: string, _sku?: string) => {
+		return { import: null, export: null };
 	};
 
 	const groupedProducts = useMemo(() => products.map((product) => {
@@ -311,7 +303,7 @@ const ProductList = () => {
 			groupKey: product.id,
 			aiHealth,
 		};
-	}), [products, inventoryReportRows]);
+	}), [products]);
 
 	const handleAddProduct = async (e: React.FormEvent) => {
 		e.preventDefault();
@@ -1180,17 +1172,6 @@ const ProductList = () => {
 							</button>
 						</div>
 					)}
-
-					<InventoryPeriodReportPanel
-						products={paginatedProducts}
-						rows={inventoryReportRows}
-						fromDate={inventoryReport.fromDate}
-						toDate={inventoryReport.toDate}
-						setFromDate={inventoryReport.setFromDate}
-						setToDate={inventoryReport.setToDate}
-						loading={inventoryReport.loading}
-						error={inventoryReport.error}
-					/>
 
 					{/* Table - Desktop */}
 					<InventoryDesktopTable

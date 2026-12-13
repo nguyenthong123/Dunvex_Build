@@ -2,6 +2,24 @@ import * as db from '../db.js';
 import dotenv from 'dotenv';
 dotenv.config();
 
+// Cooldown khi API ngân hàng lỗi liên tiếp (404/timeout): sau 3 lần lỗi
+// liên tiếp thì tạm dừng gọi 5 phút, dùng dữ liệu local trong lúc chờ.
+let bankApiConsecutiveFailures = 0;
+let bankApiCooldownUntil = 0;
+const BANK_API_FAILURE_THRESHOLD = 3;
+const BANK_API_COOLDOWN_MS = 5 * 60 * 1000;
+function noteBankApiFailure() {
+  bankApiConsecutiveFailures += 1;
+  if (bankApiConsecutiveFailures >= BANK_API_FAILURE_THRESHOLD) {
+    bankApiCooldownUntil = Date.now() + BANK_API_COOLDOWN_MS;
+    console.error(`Custom bank API failed ${bankApiConsecutiveFailures} times in a row; cooling down for 5 minutes`);
+  }
+}
+function noteBankApiSuccess() {
+  bankApiConsecutiveFailures = 0;
+  bankApiCooldownUntil = 0;
+}
+
 export default async function handler(req, res) {
   const apiToken = process.env.NEXUS_WEBHOOK_TOKEN || 'dunvex-nexus-2026';
   const token = req.body?.token || req.query?.token;
@@ -37,11 +55,14 @@ export default async function handler(req, res) {
 
       // Check if custom bank API URL is configured & enabled
       const config = db.get('system_config', 'bank_api');
-      if (config && config.isEnabled && config.apiUrl) {
+      if (config && config.isEnabled && config.apiUrl && Date.now() >= bankApiCooldownUntil) {
         try {
-          console.log(`Fetching bank transactions from custom API URL: ${config.apiUrl}`);
+          let safeApiUrl = '[invalid-url]';
+          try { const u = new URL(config.apiUrl); safeApiUrl = u.origin + u.pathname; } catch {}
+          console.log(`Fetching bank transactions from custom API URL: ${safeApiUrl}`);
           const fetchRes = await fetch(config.apiUrl, { signal: AbortSignal.timeout(5000) });
           if (fetchRes.ok) {
+            noteBankApiSuccess();
             const rawData = await fetchRes.json();
             let list = [];
             if (Array.isArray(rawData)) {
@@ -76,9 +97,11 @@ export default async function handler(req, res) {
             });
           } else {
             console.error(`Custom API returned non-OK status: ${fetchRes.status}`);
+            noteBankApiFailure();
           }
         } catch (fetchErr) {
           console.error(`Error fetching custom API URL:`, fetchErr.message);
+          noteBankApiFailure();
         }
       }
 

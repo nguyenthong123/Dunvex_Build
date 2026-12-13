@@ -283,29 +283,37 @@ export class RAMStore {
       results.push({ ...item });
     }
 
-    // 4. Order By
+    // 4. Order By — Schwartzian transform: parse ngày/tính sortKey đúng 1 lần mỗi item
+    // thay vì Date.parse() trong từng phép so sánh của .sort(). Giữ nguyên semantics cũ:
+    // chuỗi parse được thành ngày -> timestamp; null/undefined xét trước; số so theo hiệu;
+    // còn lại so chuỗi lowercase (kể cả chuỗi không phải ngày).
     if (orderByField) {
-      results.sort((a, b) => {
-        let valA = getNestedValue(a, orderByField);
-        let valB = getNestedValue(b, orderByField);
-
-        // Date/timestamp comparison
-        if (typeof valA === 'string' && !isNaN(Date.parse(valA))) valA = new Date(valA).getTime();
-        if (typeof valB === 'string' && !isNaN(Date.parse(valB))) valB = new Date(valB).getTime();
-
+      const keyed = results.map((item) => {
+        let key = getNestedValue(item, orderByField);
+        if (typeof key === 'string') {
+          const parsed = Date.parse(key);
+          if (!isNaN(parsed)) key = parsed;
+        }
+        const strKey = key === undefined || key === null || typeof key === 'number'
+          ? null
+          : String(key).toLowerCase();
+        return { item, key, strKey };
+      });
+      keyed.sort((a, b) => {
+        const valA = a.key;
+        const valB = b.key;
         if (valA === undefined || valA === null) return orderDir === 'asc' ? 1 : -1;
         if (valB === undefined || valB === null) return orderDir === 'asc' ? -1 : 1;
-
         if (typeof valA === 'number' && typeof valB === 'number') {
           return orderDir === 'asc' ? valA - valB : valB - valA;
         }
-
-        const strA = String(valA).toLowerCase();
-        const strB = String(valB).toLowerCase();
+        const strA = a.strKey ?? String(valA).toLowerCase();
+        const strB = b.strKey ?? String(valB).toLowerCase();
         if (strA < strB) return orderDir === 'asc' ? -1 : 1;
         if (strA > strB) return orderDir === 'asc' ? 1 : -1;
         return 0;
       });
+      results = keyed.map((entry) => entry.item);
     }
 
     // 5. Offset & Limit
@@ -357,10 +365,14 @@ export class RAMStore {
 
   private notifyCollection(colName: string) {
     const set = this.listeners.get(colName);
-    if (set && set.size > 0) {
-      const allDocs = this.query(colName);
-      set.forEach(listener => listener(allDocs));
-    }
+    if (!set || set.size === 0) return;
+    // Consumer hiện tại (fakeFirestore onSnapshot) đăng ký emit() không nhận tham số rồi
+    // tự getDocs()/getDoc() theo query riêng, nên query toàn bộ collection ở đây là thừa.
+    // Chỉ query khi có listener thực sự khai báo nhận docs (arity > 0) để giữ nguyên
+    // contract subscribe(colName, (docs) => ...) cho mọi consumer khác.
+    const needsDocs = Array.from(set).some(listener => listener.length > 0);
+    const allDocs = needsDocs ? this.query(colName) : [];
+    set.forEach(listener => listener(allDocs));
   }
 
   /**

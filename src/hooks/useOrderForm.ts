@@ -9,7 +9,7 @@ import { collection, query, onSnapshot, doc, getDoc, serverTimestamp, where, get
 import { customerRebateService } from '../services/dataAccess';
 import { useProducts } from './useProducts';
 import { useCustomers } from './useCustomers';
-import { sendTelegramNotification, notifyOrderEvent } from '../utils/telegramNotify';
+import { notifyOrderEvent } from '../utils/telegramNotify';
 import { beginOrReuseAction, classifyBatchError, clearPendingAction, getStableActionDocId } from '../services/actionIdempotency';
 import { buildOrderReturnMovement, resolveInventoryStockProduct, resolveOrderRollbackTargets } from '../services/inventoryMovementService';
 
@@ -1261,15 +1261,21 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 				}, { idempotencyKey: orderAction.actionId, pendingScope: orderScope });
 				clearPendingAction(orderScope);
 
-				const actorName = owner.userDisplayName || auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên';
-				notifyOrderEvent(owner.ownerId, {
-					customerName: orderData.customerName,
-					totalAmount: finalTotal,
-					status: orderStatus === 'Đơn chốt' ? 'Đơn chốt (Đã sửa)' : (orderStatus || 'Đã sửa đơn'),
-					actorName,
-					orderId: editId,
-					orderCode: orderData.orderCode || ''
-				}).catch(err => console.warn('Lỗi gửi Telegram khi sửa đơn:', err));
+				// TG-04: sửa đơn chuyển sang 'Đơn chốt' do backend /_batch bắn Telegram
+				// sau commit — frontend không gửi nữa để tránh trùng 2 tin. Các sửa đơn
+				// còn lại (đơn tạm, đã chốt sửa tiếp, huỷ chốt) backend không bắn nên giữ.
+				const isTransitionToConfirmed = originalOrder?.status !== 'Đơn chốt' && orderStatus === 'Đơn chốt';
+				if (!isTransitionToConfirmed) {
+					const actorName = owner.userDisplayName || auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên';
+					notifyOrderEvent(owner.ownerId, {
+						customerName: orderData.customerName,
+						totalAmount: finalTotal,
+						status: orderStatus === 'Đơn chốt' ? 'Đơn chốt (Đã sửa)' : (orderStatus || 'Đã sửa đơn'),
+						actorName,
+						orderId: editId,
+						orderCode: orderData.orderCode || ''
+					}).catch(err => console.warn('Lỗi gửi Telegram khi sửa đơn:', err));
+				}
 
 			} else {
 				orderData.createdAt = {
@@ -1420,16 +1426,9 @@ export function useOrderForm({ owner, showToast, editId, location, onSuccess }: 
 				}, { idempotencyKey: orderAction.actionId, pendingScope: orderScope });
 				clearPendingAction(orderScope);
 
-				const actorName = owner.userDisplayName || auth.currentUser?.displayName || auth.currentUser?.email || 'Nhân viên';
-				notifyOrderEvent(owner.ownerId, {
-					customerName: orderData.customerName,
-					totalAmount: finalTotal,
-					status: orderStatus || 'Đơn chốt',
-					actorName,
-					orderId: newOrderId,
-					orderCode: orderData.orderCode || '',
-					note: orderData.note || ''
-				}).catch(err => console.warn('Lỗi gửi Telegram khi tạo đơn mới:', err));
+				// TG-04: đơn mới do backend /_batch bắn Telegram sau commit;
+				// frontend không gọi notifyOrderEvent nữa để tránh trùng 2 tin
+				// và tránh request bị huỷ khi đóng form/chuyển trang.
 
 			}
 			vibrate([100, 50, 100]);

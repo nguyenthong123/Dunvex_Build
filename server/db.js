@@ -16,6 +16,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const dbEvents = new EventEmitter();
+// Nhiều kết nối SSE cùng lắng nghe 'change' — không giới hạn listener (PERF-02).
+dbEvents.setMaxListeners(0);
 
 const DATA_DIR = path.resolve(__dirname, '..', 'data');
 const DB_PATH = process.env.NODE_ENV === 'test' && process.env.DUNVEX_DB_PATH
@@ -24,6 +26,58 @@ const DB_PATH = process.env.NODE_ENV === 'test' && process.env.DUNVEX_DB_PATH
 
 /** @type {import('better-sqlite3').Database} */
 let db;
+
+// PERF-01: bảng đã ensure (tạo table/virtual column/index) trong phiên chạy này.
+// Reset ở close() để lần load() sau (vd unit test mở DB khác) ensure lại từ đầu.
+const ensuredTables = new Set();
+let deletionsTableEnsured = false;
+
+// PERF-02: gom sự kiện 'change' trong transaction, chỉ emit sau khi commit.
+// pendingChanges khóa theo collection+ownerId nên 1 batch 50 ops chỉ còn
+// tối đa 1 sự kiện cho mỗi (collection, ownerId).
+let txDepth = 0;
+const pendingChanges = new Map();
+
+function emitChange(collection, ownerId) {
+  const item = { collection, ownerId: ownerId ?? null };
+  if (txDepth > 0) {
+    pendingChanges.set(`${collection}\u0000${item.ownerId ?? ''}`, item);
+  } else {
+    dbEvents.emit('change', item);
+  }
+}
+
+function flushPendingChanges() {
+  if (pendingChanges.size === 0) return;
+  const items = [...pendingChanges.values()];
+  pendingChanges.clear();
+  for (const item of items) {
+    dbEvents.emit('change', item);
+  }
+}
+
+/**
+ * Chạy callback trong 1 SQLite transaction (lồng nhau = savepoint của
+ * better-sqlite3). Sự kiện 'change' phát sinh bên trong chỉ được emit khi
+ * transaction ngoài cùng commit thành công; rollback thì bỏ các sự kiện
+ * của phần bị rollback (kể cả rollback savepoint lồng nhau mà tầng ngoài
+ * bắt lỗi rồi commit tiếp — khôi phục snapshot pendingChanges).
+ */
+function runInTransaction(callback) {
+  const snapshot = new Map(pendingChanges);
+  txDepth++;
+  try {
+    const result = db.transaction(callback)();
+    txDepth--;
+    if (txDepth === 0) flushPendingChanges();
+    return result;
+  } catch (err) {
+    txDepth--;
+    pendingChanges.clear();
+    for (const [key, item] of snapshot) pendingChanges.set(key, item);
+    throw err;
+  }
+}
 
 // ─── Init ─────────────────────────────────────────────────
 
@@ -58,7 +112,7 @@ export function load(filePath) {
   // Performance settings
   db.pragma('journal_mode = WAL');       // Write-Ahead Log — faster concurrent reads
   db.pragma('synchronous = NORMAL');      // Safe enough with WAL, much faster
-  db.pragma('cache_size = -8000');        // 8MB cache
+  db.pragma('cache_size = -32000');       // 32MB cache (PERF-09)
   db.pragma('foreign_keys = ON');
   db.pragma('busy_timeout = 5000');       // Wait 5s before failing on lock
 
@@ -129,6 +183,9 @@ const INDEXABLE_FIELDS = ['ownerId', 'createdAt', 'updatedAt', 'status', 'custom
 function ensureTable(collection) {
   const safeName = collection.replace(/[^a-zA-Z0-9_]/g, '_');
 
+  // PERF-01: đã ensure trong phiên này thì bỏ qua toàn bộ DDL/PRAGMA.
+  if (ensuredTables.has(safeName)) return safeName;
+
   // Check if table exists
   const exists = db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name=?`
@@ -176,6 +233,7 @@ function ensureTable(collection) {
     }
   });
 
+  ensuredTables.add(safeName);
   return safeName;
 }
 
@@ -221,81 +279,175 @@ function normalizeDoc(data) {
 
 // ─── CRUD ─────────────────────────────────────────────────
 
-/**
- * Get all documents in a collection, with optional filters.
- * Supports: where (field:op:value), search (LIKE), orderBy, limit, offset
- */
-export function getAll(collection, options = {}) {
-  const tbl = tableName(collection);
-  ensureTable(collection);
+// ─── Query building (getAll / countAll) ───────────────────
 
+const VALID_FIELD = /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
+
+/** Biểu thức SQL cho 1 field: cột id, virtual column có index, hoặc json_extract. */
+function fieldExpr(field) {
+  if (field === 'id') return '"id"';
+  if (INDEXABLE_FIELDS.includes(field)) return `"${field}"`;
+  return `json_extract(doc, '$.${field}')`;
+}
+
+function normalizeWhereValue(value) {
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'number' || typeof value === 'string') return value;
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+/**
+ * Timestamp đồng bộ (ms) của 1 doc, tính ngay trong SQLite cho sync pull:
+ * max(updated_at, updatedAt, createdAt) sau khi parse số ms hoặc chuỗi ISO.
+ * Lấy max thay vì chỉ updated_at để bản ghi sửa trên Web (chỉ updatedAt mới,
+ * updated_at cũ) không bị delta pull bỏ sót; client upsert LWW nên nhận
+ * thừa bản ghi cũ là vô hại. Giá trị không parse được tính là 0.
+ */
+function syncTimestampExpr() {
+  const parsed = (field) => `CASE json_type(doc, '$.${field}')`
+    + ` WHEN 'integer' THEN CAST(json_extract(doc, '$.${field}') AS REAL)`
+    + ` WHEN 'real' THEN CAST(json_extract(doc, '$.${field}') AS REAL)`
+    + ` WHEN 'text' THEN COALESCE(CAST(ROUND((julianday(json_extract(doc, '$.${field}')) - 2440587.5) * 86400000) AS REAL), 0)`
+    + ' ELSE 0 END';
+  return `max(${parsed('updated_at')}, ${parsed('updatedAt')}, ${parsed('createdAt')})`;
+}
+
+/**
+ * Dựng WHERE + params từ options.where / search / updatedAfter / updatedUntil.
+ * - where: mảng clause chuỗi 'field:op:value' hoặc object {field, op, value}.
+ *   Op: ==, =, !=, <>, >, <, >=, <=, in, not-in (value là mảng), array-contains.
+ *   Value object giữ nguyên type (số/boolean/null) để so sánh đúng trong SQLite;
+ *   value từ clause chuỗi luôn là chuỗi như trước.
+ * - updatedAfter (ms): timestamp đồng bộ > giá trị này (delta sync `since`).
+ * - updatedUntil (ms): timestamp đồng bộ <= giá trị này (snapshot `until`).
+ * Field không có virtual column vẫn lọc trong SQLite bằng json_extract
+ * (không tải toàn bảng về JS), chỉ là không dùng được index.
+ */
+function buildWhereConditions(options) {
   const conditions = [];
   const params = [];
 
-  // Build WHERE from options.where hoặc query string format
+  const addClause = (field, op, value) => {
+    // Field được nội suy vào SQL nên phải validate chặt; clause sai bị bỏ qua.
+    if (typeof field !== 'string' || !VALID_FIELD.test(field)) return;
+    const expr = fieldExpr(field);
+    if (value === null || value === undefined) {
+      if (op === '!=' || op === '<>') conditions.push(`${expr} IS NOT NULL`);
+      else if (op === '==' || op === '=') conditions.push(`${expr} IS NULL`);
+      return;
+    }
+    if ((op === 'in' || op === 'not-in') && Array.isArray(value)) {
+      if (value.length === 0) {
+        conditions.push(op === 'in' ? '1 = 0' : '1 = 1');
+        return;
+      }
+      conditions.push(`${expr} ${op === 'in' ? 'IN' : 'NOT IN'} (${value.map(() => '?').join(', ')})`);
+      for (const item of value) params.push(normalizeWhereValue(item));
+      return;
+    }
+    if (op === 'array-contains') {
+      conditions.push(
+        `((json_type(doc, '$.${field}') = 'array' AND EXISTS (SELECT 1 FROM json_each(doc, '$.${field}') WHERE value = ?)) OR ${expr} = ?)`
+      );
+      params.push(normalizeWhereValue(value), normalizeWhereValue(value));
+      return;
+    }
+    conditions.push(`${expr} ${sqlOp(op)} ?`);
+    params.push(normalizeWhereValue(value));
+  };
+
   if (options.where && Array.isArray(options.where)) {
     for (const clause of options.where) {
       if (typeof clause === 'string') {
         const parts = clause.split(':');
         if (parts.length >= 3) {
-          const field = parts[0];
-          const op = parts[1];
-          const value = parts.slice(2).join(':');
-          if (INDEXABLE_FIELDS.includes(field)) {
-            conditions.push(`"${field}" ${sqlOp(op)} ?`);
-          } else {
-            conditions.push(`json_extract(doc, '$.${field}') ${sqlOp(op)} ?`);
-          }
-          params.push(value);
+          addClause(parts[0], parts[1], parts.slice(2).join(':'));
         }
-      } else if (typeof clause === 'object') {
-        const field = clause.field;
-        if (INDEXABLE_FIELDS.includes(field)) {
-          conditions.push(`"${field}" ${sqlOp(clause.op)} ?`);
-        } else {
-          conditions.push(`json_extract(doc, '$.${field}') ${sqlOp(clause.op)} ?`);
-        }
-        params.push(String(clause.value));
+      } else if (clause && typeof clause === 'object') {
+        addClause(clause.field, clause.op, clause.value);
       }
     }
   }
 
-  // Build SEARCH (LIKE on doc JSON string with accent insensitivity & multi-token support)
+  // SEARCH (LIKE trên chuỗi JSON, không dấu, nhiều token)
   if (options.search && typeof options.search === 'string' && options.search.trim().length > 0) {
-    const rawNoAcc = removeAccents(options.search).trim();
-    const tokens = rawNoAcc.split(/\s+/).filter(Boolean);
-    if (tokens.length > 0) {
-      for (const token of tokens) {
-        conditions.push(`remove_accents(doc) LIKE ?`);
-        params.push(`%${token}%`);
-      }
+    const tokens = removeAccents(options.search).trim().split(/\s+/).filter(Boolean);
+    for (const token of tokens) {
+      conditions.push('remove_accents(doc) LIKE ?');
+      params.push(`%${token}%`);
     }
   }
 
+  // excludeDeleted: bỏ bản ghi soft-deleted (is_deleted=1 / deleted=true) mà
+  // App Native đồng bộ lên; bản ghi thiếu field vẫn được giữ (COALESCE 0).
+  // Chỉ bật khi caller yêu cầu (GET collection cho Web) — sync pull vẫn cần
+  // thấy bản ghi đã xoá để lan truyền việc xoá sang thiết bị khác.
+  if (options.excludeDeleted) {
+    conditions.push("COALESCE(json_extract(doc, '$.is_deleted'), 0) != 1");
+    conditions.push("COALESCE(json_extract(doc, '$.deleted'), 0) != 1");
+  }
+
+  if (Number.isFinite(options.updatedAfter)) {
+    conditions.push(`${syncTimestampExpr()} > ?`);
+    params.push(options.updatedAfter);
+  }
+  if (Number.isFinite(options.updatedUntil)) {
+    conditions.push(`${syncTimestampExpr()} <= ?`);
+    params.push(options.updatedUntil);
+  }
+
+  return { conditions, params };
+}
+
+/**
+ * Get all documents in a collection, with optional filters.
+ * Supports: where (mảng 'field:op:value' hoặc {field,op,value}), search,
+ * orderBy ('field:asc|desc', {field,direction} hoặc mảng các mục đó),
+ * limit, offset, updatedAfter, updatedUntil — lọc/sort/cắt trong SQLite.
+ */
+export function getAll(collection, options = {}) {
+  const tbl = tableName(collection);
+  ensureTable(collection);
+
+  const { conditions, params } = buildWhereConditions(options);
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  // ORDER BY
+  // ORDER BY: 'field:asc|desc', {field, direction} hoặc mảng các mục đó.
+  // Thêm tiebreak id ASC để phân trang ổn định khi khóa sort trùng nhau.
   let orderClause = '';
   if (options.orderBy) {
-    const parts = typeof options.orderBy === 'string'
-      ? options.orderBy.split(':')
-      : [options.orderBy.field, options.orderBy.direction || 'asc'];
-    const field = parts[0];
-    const dir = (parts[1] || 'asc').toUpperCase();
-    if (INDEXABLE_FIELDS.includes(field)) {
-      orderClause = `ORDER BY "${field}" ${dir === 'DESC' ? 'DESC' : 'ASC'}`;
-    } else {
-      orderClause = `ORDER BY json_extract(doc, '$.${field}') ${dir === 'DESC' ? 'DESC' : 'ASC'}`;
+    const specs = (Array.isArray(options.orderBy) ? options.orderBy : [options.orderBy])
+      .map((spec) => {
+        const parts = typeof spec === 'string'
+          ? spec.split(':')
+          : [spec?.field, spec?.direction || 'asc'];
+        return { field: parts[0], dir: String(parts[1] || 'asc').toUpperCase() === 'DESC' ? 'DESC' : 'ASC' };
+      })
+      .filter((spec) => typeof spec.field === 'string' && VALID_FIELD.test(spec.field));
+    if (specs.length > 0) {
+      const terms = specs.map((spec) => `${fieldExpr(spec.field)} ${spec.dir}`);
+      if (!specs.some((spec) => spec.field === 'id')) terms.push('"id" ASC');
+      orderClause = `ORDER BY ${terms.join(', ')}`;
     }
   }
 
-  // LIMIT & OFFSET
+  // LIMIT & OFFSET cắt trong SQLite, không trần cứng (caller tự quyết limit;
+  // limit <= 0 / không truyền = lấy hết như trước). Offset dùng được cả khi
+  // không có limit nhờ LIMIT -1.
   let limitClause = '';
-  if (options.limit && options.limit > 0) {
-    limitClause = `LIMIT ${Math.min(options.limit, 5000)}`;
-    if (options.offset && options.offset > 0) {
-      limitClause += ` OFFSET ${options.offset}`;
+  const limit = Math.floor(Number(options.limit));
+  const offset = Math.floor(Number(options.offset));
+  if (Number.isFinite(limit) && limit > 0) {
+    limitClause = 'LIMIT ?';
+    params.push(limit);
+    if (Number.isFinite(offset) && offset > 0) {
+      limitClause += ' OFFSET ?';
+      params.push(offset);
     }
+  } else if (Number.isFinite(offset) && offset > 0) {
+    limitClause = 'LIMIT -1 OFFSET ?';
+    params.push(offset);
   }
 
   const sql = `SELECT doc FROM "${tbl}" ${whereClause} ${orderClause} ${limitClause}`;
@@ -311,46 +463,7 @@ export function countAll(collection, options = {}) {
   const tbl = tableName(collection);
   ensureTable(collection);
 
-  const conditions = [];
-  const params = [];
-
-  if (options.where && Array.isArray(options.where)) {
-    for (const clause of options.where) {
-      if (typeof clause === 'string') {
-        const parts = clause.split(':');
-        if (parts.length >= 3) {
-          const field = parts[0];
-          const op = parts[1];
-          const value = parts.slice(2).join(':');
-          if (INDEXABLE_FIELDS.includes(field)) {
-            conditions.push(`"${field}" ${sqlOp(op)} ?`);
-          } else {
-            conditions.push(`json_extract(doc, '$.${field}') ${sqlOp(op)} ?`);
-          }
-          params.push(value);
-        }
-      } else if (typeof clause === 'object') {
-        const field = clause.field;
-        if (INDEXABLE_FIELDS.includes(field)) {
-          conditions.push(`"${field}" ${sqlOp(clause.op)} ?`);
-        } else {
-          conditions.push(`json_extract(doc, '$.${field}') ${sqlOp(clause.op)} ?`);
-        }
-        params.push(String(clause.value));
-      }
-    }
-  }
-
-  if (options.search && typeof options.search === 'string' && options.search.trim().length > 0) {
-    const rawNoAcc = removeAccents(options.search).trim();
-    const tokens = rawNoAcc.split(/\s+/).filter(Boolean);
-    if (tokens.length > 0) {
-      for (const token of tokens) {
-        conditions.push(`remove_accents(doc) LIKE ?`);
-        params.push(`%${token}%`);
-      }
-    }
-  }
+  const { conditions, params } = buildWhereConditions(options);
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   
@@ -364,12 +477,10 @@ export function get(collection, id) {
   const tbl = tableName(collection);
   ensureTable(collection);
 
-  // Try primary key first
-  let row = db.prepare(`SELECT doc FROM "${tbl}" WHERE id = ?`).get(id);
-  if (row) return JSON.parse(row.doc);
-
-  // Fallback: match by doc.id in JSON
-  row = db.prepare(`SELECT doc FROM "${tbl}" WHERE json_extract(doc, '$.id') = ?`).get(id);
+  // Chỉ tra theo Primary Key: mọi đường ghi (migrate/create/update) đều dùng
+  // doc.id làm PK. Bỏ fallback json_extract(doc,'$.id') vì đó là full-table
+  // scan mỗi lần không thấy bản ghi (PERF-08).
+  const row = db.prepare(`SELECT doc FROM "${tbl}" WHERE id = ?`).get(id);
   return row ? JSON.parse(row.doc) : null;
 }
 
@@ -389,7 +500,8 @@ export function create(collection, data, customId) {
   };
 
   db.prepare(`INSERT OR REPLACE INTO "${tbl}" (id, doc) VALUES (?, ?)`).run(id, JSON.stringify(doc));
-  dbEvents.emit('change', { collection });
+  // settings dùng id = ownerId theo quy ước, doc có thể không có field ownerId.
+  emitChange(collection, doc.ownerId || (collection === 'settings' ? id : null));
   return doc;
 }
 
@@ -418,13 +530,13 @@ export function update(collection, id, data) {
   };
 
   db.prepare(`INSERT OR REPLACE INTO "${tbl}" (id, doc) VALUES (?, ?)`).run(id, JSON.stringify(doc));
-  dbEvents.emit('change', { collection });
+  emitChange(collection, doc.ownerId || existing.ownerId || (collection === 'settings' ? id : null));
   return doc;
 }
 
 /** Ensure _deletions table exists for tombstone tracking across devices */
 export function ensureDeletionsTable() {
-  if (!db) return;
+  if (!db || deletionsTableEnsured) return;
   db.exec(`
     CREATE TABLE IF NOT EXISTS "_deletions" (
       collection TEXT NOT NULL,
@@ -437,6 +549,7 @@ export function ensureDeletionsTable() {
   try {
     db.exec(`CREATE INDEX IF NOT EXISTS "idx_deletions_owner_time" ON "_deletions"(ownerId, deletedAt)`);
   } catch {}
+  deletionsTableEnsured = true;
 }
 
 /** Record a deletion for syncing to offline devices */
@@ -483,13 +596,13 @@ export function remove(collection, id) {
   ensureTable(collection);
 
   const existing = get(collection, id);
-  const ownerId = existing?.ownerId || null;
+  const ownerId = existing?.ownerId || (collection === 'settings' ? id : null);
 
   // Try primary key match first
   let result = db.prepare(`DELETE FROM "${tbl}" WHERE id = ?`).run(id);
   if (result.changes > 0) {
     recordDeletion(collection, id, ownerId);
-    dbEvents.emit('change', { collection });
+    emitChange(collection, ownerId);
     return true;
   }
 
@@ -497,7 +610,7 @@ export function remove(collection, id) {
   result = db.prepare(`DELETE FROM "${tbl}" WHERE json_extract(doc, '$.id') = ?`).run(id);
   if (result.changes > 0) {
     recordDeletion(collection, id, ownerId);
-    dbEvents.emit('change', { collection });
+    emitChange(collection, ownerId);
     return true;
   }
   return false;
@@ -510,9 +623,9 @@ export function getOrCreate(collection, id, defaultData = {}) {
   return create(collection, { id, ...defaultData }, id);
 }
 
-/** Batch write trong 1 transaction */
+/** Batch write trong 1 transaction; sự kiện 'change' gom lại, emit sau commit. */
 export function batchWrite(operations) {
-  const batch = db.transaction(() => {
+  runInTransaction(() => {
     for (const op of operations) {
       switch (op.type) {
         case 'create':
@@ -527,13 +640,19 @@ export function batchWrite(operations) {
       }
     }
   });
-  batch();
 }
 
-/** Run a synchronous callback and commit all SQLite writes together. */
+/**
+ * Run a synchronous callback and commit all SQLite writes together.
+ * Sự kiện 'change' bên trong chỉ emit sau khi commit thành công.
+ */
 export function withTransaction(callback) {
-  const transaction = db.transaction(callback);
-  return transaction();
+  return runInTransaction(callback);
+}
+
+/** Đang ở trong withTransaction/batchWrite hay không (chưa commit). */
+export function inTransaction() {
+  return txDepth > 0;
 }
 
 // Aliases for backward compatibility
@@ -581,7 +700,9 @@ export function forceFlush() {
 function sqlOp(op) {
   switch (op) {
     case '==': return '=';
+    case '=': return '=';
     case '!=': return '!=';
+    case '<>': return '!=';
     case '>': return '>';
     case '<': return '<';
     case '>=': return '>=';
@@ -600,6 +721,11 @@ export function close() {
       console.error('[DB] Error closing database:', e.message);
     }
     db = null;
+    // PERF-01: lần load() sau phải ensure lại table/index trên DB mới.
+    ensuredTables.clear();
+    deletionsTableEnsured = false;
+    txDepth = 0;
+    pendingChanges.clear();
     console.log('[DB] Connection closed successfully');
   }
 }

@@ -1,5 +1,12 @@
-import * as db from '../db.js';
-import { sendTelegramMessage } from '../telegram-helper.js';
+import { sendTelegramMessage, dispatchN8nAlertHub, resolveTelegramCredentials } from '../telegram-helper.js';
+
+// Lỗi trả về client/log không được lộ bot token (kể cả khi message lỗi
+// của fetch/Telegram vô tình chứa URL dạng bot<token>).
+function safeErrorMessage(error, botToken) {
+  let message = String(error?.message || error || 'Failed to send Telegram message');
+  if (botToken) message = message.split(botToken).join('[redacted]');
+  return message.replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot[redacted]');
+}
 
 async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -19,20 +26,26 @@ async function handler(req, res) {
       return res.status(400).json({ error: "Missing ownerId" });
     }
 
-    const apiKeys = db.getAll('api_keys');
-    const keyDoc = apiKeys.find(k => k.ownerId === ownerId || k.id === ownerId);
+    // Cùng logic tìm credentials với telegram-helper: api_keys theo index
+    // ownerId + id === ownerId, ưu tiên token & enabled === true, rồi token
+    // & enabled !== false, fallback settings/{ownerId}. Không quét toàn bảng.
+    const keyDoc = resolveTelegramCredentials(ownerId);
     if (!keyDoc) {
-      return res.status(403).json({ error: "Owner API keys not found" });
+      return res.status(403).json({ success: false, error: "Owner API keys not found" });
     }
 
     const botToken = keyDoc.telegramBotToken;
     const chatId = keyDoc.telegramGroupChatId || keyDoc.telegramChatId;
 
-    if (!botToken || keyDoc.enabled !== true) {
-      return res.status(403).json({ error: "Invalid or disabled bot token" });
+    // Chỉ chặn khi enabled === false; enabled undefined vẫn gửi.
+    if (keyDoc.enabled === false) {
+      return res.status(403).json({ success: false, error: "Invalid or disabled bot token" });
+    }
+    if (!botToken) {
+      return res.status(403).json({ success: false, error: "Chưa cấu hình Telegram Bot Token" });
     }
     if (!chatId) {
-      return res.status(400).json({ error: "Chưa cấu hình Telegram Group Chat ID" });
+      return res.status(400).json({ success: false, error: "Chưa cấu hình Telegram Group Chat ID" });
     }
 
     // ── KIỂM TRA CÔNG TẮC BẬT/TẮT TỪNG LOẠI THÔNG BÁO ──
@@ -55,46 +68,38 @@ async function handler(req, res) {
       return res.status(200).json({ success: true, skipped: true, reason: "Đã tắt thông báo báo cáo cuối ngày" });
     }
 
-    // ── ĐIỀU PHỐI QUA N8N ALERT HUB (CHUẨN N8N ENGINE) ──
-    let n8nSuccess = false;
-    let n8nAccepted = false;
+    if (!message) {
+      return res.status(400).json({ success: false, error: "Missing message" });
+    }
+
+    // n8n chỉ là kênh phụ chạy nền khi được cấu hình chủ động bằng env:
+    // không await, thành công/thất bại của n8n không chặn hay nuốt Telegram.
+    const n8nDispatched = Boolean(process.env.N8N_ALERT_HUB_URL);
+    if (n8nDispatched) {
+      void dispatchN8nAlertHub({
+        ownerId,
+        eventType,
+        botToken,
+        chatId,
+        message,
+        data
+      }).catch(err => console.warn('[n8n Alert Hub] Background dispatch error:', safeErrorMessage(err, botToken)));
+    }
+
+    // Luồng chính: gửi thẳng Telegram API. Chỉ thành công thật mới 200.
     try {
-      const n8nWebhookUrl = process.env.N8N_ALERT_HUB_URL || "https://34-169-201-51.sslip.io/webhook/dunvex-events";
-      const n8nRes = await fetch(n8nWebhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ownerId,
-          eventType,
-          botToken,
-          chatId,
-          message,
-          data
-        }),
-        signal: AbortSignal.timeout(3500)
-      });
-      if (n8nRes.ok) {
-        n8nSuccess = true;
-        n8nAccepted = true;
-      }
-    } catch (n8nErr) {
-      console.warn('[n8n Webhook] Fetch error:', n8nErr.message);
+      await sendTelegramMessage(botToken, chatId, message);
+    } catch (teleErr) {
+      const error = safeErrorMessage(teleErr, botToken);
+      console.error("Failed to send Telegram message:", error);
+      return res.status(502).json({ success: false, error });
     }
 
-    // Dự phòng trực tiếp nạp Telegram CHỈ KHI n8n không thể kết nối hoặc n8n bị lỗi hoàn toàn
-    if (!n8nSuccess && !n8nAccepted && message) {
-      try {
-        await sendTelegramMessage(botToken, chatId, message);
-      } catch (teleErr) {
-        console.error("Failed to send Telegram message fallback:", teleErr.message);
-      }
-    }
-
-    return res.status(200).json({ success: true, n8nDispatched: n8nSuccess });
+    return res.status(200).json({ success: true, n8nDispatched });
 
   } catch (error) {
-    console.error("Telegram Notify error:", error);
-    return res.status(500).json({ error: error.message || "Internal server error" });
+    console.error("Telegram Notify error:", safeErrorMessage(error));
+    return res.status(500).json({ success: false, error: safeErrorMessage(error) || "Internal server error" });
   }
 }
 

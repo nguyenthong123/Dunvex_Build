@@ -244,36 +244,53 @@ router.get('/pull', requireAuth, async (req, res) => {
       changes[table] = [];
     }
 
+    // PERF-06: lọc ownerId + timestamp, sort id và cắt trang ngay trong
+    // SQLite cho từng bảng; mỗi trang chỉ đọc tối đa remaining+1 dòng
+    // (dòng thừa để biết bảng còn dữ liệu hay không mà không cần COUNT).
+    // Contract giữ nguyên: cursor 'tableIndex:rowOffset', next_cursor,
+    // page_size, thứ tự bảng SYNC_TABLES, id ASC trong từng bảng.
     let remaining = pageSize;
     let nextCursor = null;
     for (let index = tableIndex; index < SYNC_TABLES.length && remaining > 0; index++) {
       const table = SYNC_TABLES[index];
-      let allRows = [];
+      const offset = index === tableIndex ? rowOffset : 0;
+      let pageRows = [];
+      let hasMoreInTable = false;
       try {
-        if (['settings', 'system_config'].includes(table)) {
-          allRows = db.getAll(table) || [];
+        // settings: chỉ doc của đúng owner này (id = ownerId theo quy ước),
+        // không kéo settings của shop khác. Nếu doc theo id không có/không
+        // thuộc owner thì mới tìm theo field ownerId (vẫn lọc trong SQLite).
+        const ownSettings = table === 'settings' ? db.get('settings', ownerId) : null;
+        if (ownSettings && (!ownSettings.ownerId || ownSettings.ownerId === ownerId)) {
+          const itemUpdatedAt = Math.max(
+            getTimestampMs(ownSettings.updated_at),
+            getTimestampMs(ownSettings.updatedAt),
+            getTimestampMs(ownSettings.createdAt),
+          );
+          const passes = (sinceTimestamp === 0 || itemUpdatedAt > sinceTimestamp)
+            && (!isPaged || itemUpdatedAt <= serverTime);
+          pageRows = passes && offset === 0 ? [ownSettings] : [];
         } else {
-          allRows = db.getAll(table, {
-            where: [`ownerId:==:${ownerId}`]
+          const rows = db.getAll(table, {
+            // system_config là cấu hình toàn cục; các bảng còn lại theo owner.
+            where: table === 'system_config'
+              ? []
+              : [{ field: 'ownerId', op: '==', value: ownerId }],
+            orderBy: { field: 'id', direction: 'asc' },
+            ...(sinceTimestamp !== 0 ? { updatedAfter: sinceTimestamp } : {}),
+            ...(isPaged ? { updatedUntil: serverTime, limit: remaining + 1, offset } : { offset }),
           }) || [];
+          hasMoreInTable = isPaged && rows.length > remaining;
+          pageRows = hasMoreInTable ? rows.slice(0, remaining) : rows;
         }
       } catch (tableErr) {
         console.warn(`[Sync Pull] Warning querying table ${table}:`, tableErr.message);
       }
 
-      // Filter rows modified after `sinceTimestamp` (when since=0, return all)
-      const modified = allRows.filter(row => {
-        const itemUpdatedAt = getTimestampMs(row.updated_at || row.updatedAt || row.createdAt);
-        if (sinceTimestamp !== 0 && itemUpdatedAt <= sinceTimestamp) return false;
-        return !isPaged || itemUpdatedAt <= serverTime;
-      }).sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')));
-
-      const offset = index === tableIndex ? rowOffset : 0;
-      const pageRows = modified.slice(offset, offset + remaining);
       changes[table] = pageRows;
       remaining -= pageRows.length;
 
-      if (offset + pageRows.length < modified.length) {
+      if (hasMoreInTable) {
         nextCursor = `${index}:${offset + pageRows.length}`;
         break;
       }

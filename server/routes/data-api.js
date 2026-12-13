@@ -3,7 +3,7 @@ import express from 'express';
 import rateLimit from 'express-rate-limit';
 import * as db from '../db.js';
 import { resolveSession } from '../auth-session.js';
-import { dispatchNotification } from '../telegram-helper.js';
+import { dispatchNotification, dispatchNewOrderNotification } from '../telegram-helper.js';
 import { ioInstance } from '../signaling.js';
 import { calculateInventorySummary } from '../inventory-summary.js';
 
@@ -104,8 +104,15 @@ function invalidateCache(collection, ownerId) {
   }
 }
 
-// Global listener for ANY database changes (e.g., from webhooks or other processes)
+// Global listener for ANY database changes (e.g., from webhooks or other processes).
+// PERF-02: khi event có ownerId (và không phải collection dùng chung), chỉ xoá
+// cache của đúng shop đó; không có ownerId/global thì giữ xoá toàn bộ như cũ
+// để không phục vụ dữ liệu cũ cho các nguồn phát event chưa gắn ownerId.
 db.dbEvents.on('change', (data) => {
+  if (data?.ownerId && !GLOBAL_COLLECTIONS.includes(data.collection)) {
+    invalidateCache(data.collection, data.ownerId);
+    return;
+  }
   for (const key of cache.keys()) {
     if (key.includes(`:${data.collection}:`) || key.endsWith(`:${data.collection}`)) {
       cache.delete(key);
@@ -133,8 +140,17 @@ export async function requireAuth(req, res, next) {
       if (!ownerId) {
         return res.status(401).json({ error: 'Missing x-owner-id header for API key auth' });
       }
-      const apiKeys = db.getAll('api_keys');
-      const keyDoc = apiKeys.find(k =>
+      // PERF-03: chỉ tra api_keys của đúng owner (index ownerId) + bản ghi
+      // có id === ownerId, thay vì quét toàn bảng. Hợp của hai tập này đúng
+      // bằng điều kiện cũ (k.ownerId === ownerId || k.id === ownerId).
+      const ownerKeys = db.getAll('api_keys', {
+        where: [{ field: 'ownerId', op: '==', value: ownerId }],
+      }) || [];
+      const keyById = db.get('api_keys', ownerId);
+      const apiKeyCandidates = keyById && !ownerKeys.some(k => k.id === keyById.id)
+        ? [...ownerKeys, keyById]
+        : ownerKeys;
+      const keyDoc = apiKeyCandidates.find(k =>
         (k.ownerId === ownerId || k.id === ownerId) && k.key === apiKey
       );
       if (!keyDoc || keyDoc.enabled !== true) {
@@ -210,7 +226,17 @@ router.get('/stream', requireAuth, (req, res) => {
     if (res.flush) res.flush();
   }, 30000);
 
+  const clientOwnerId = req.verifiedOwnerId;
   const onChange = (data) => {
+    // PERF-02: không phát sự kiện của shop khác sang client này, trừ
+    // collection dùng chung hoặc event chưa gắn ownerId (nguồn cũ).
+    if (
+      data?.ownerId &&
+      data.ownerId !== clientOwnerId &&
+      !GLOBAL_COLLECTIONS.includes(data.collection)
+    ) {
+      return;
+    }
     res.write(`data: ${JSON.stringify({ type: 'change', collection: data.collection })}\n\n`);
     if (res.flush) res.flush();
   };
@@ -281,6 +307,13 @@ router.get('/:collection', requireAuth, (req, res) => {
     }
 
     const filters = { where };
+    // PERF-04: phân trang Web đọc thẳng từ VPS nên phải loại bản ghi
+    // soft-deleted như ramStore.query vẫn làm, trừ khi client lọc rõ
+    // is_deleted/deleted hoặc đang đọc thùng rác.
+    const asksDeleted = where.some((c) => c.field === 'is_deleted' || c.field === 'deleted');
+    if (!asksDeleted && collection !== 'trash') {
+      filters.excludeDeleted = true;
+    }
     
     if (req.query.search) {
       filters.search = String(req.query.search);
@@ -299,14 +332,39 @@ router.get('/:collection', requireAuth, (req, res) => {
       const parts = req.query.orderBy.split(':');
       filters.orderBy = { field: parts[0], direction: parts[1] || 'asc' };
     }
-    if (req.query.limit) {
-      filters.limit = parseInt(req.query.limit) || 500;
+    // PERF-04: phân trang thật cho Web. limit/offset/search/where/orderBy đều
+    // đẩy xuống SQLite qua db.getAll; ownerId đã bị ép ở trên (client gửi
+    // where ownerId:... sẽ bị bỏ qua), nên không lộ dữ liệu shop khác.
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedOffset = parseInt(req.query.offset, 10);
+    const hasLimit = Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const hasOffset = Number.isFinite(parsedOffset) && parsedOffset > 0;
+    const isPaginated = hasLimit || req.query.offset !== undefined;
+    if (hasLimit) {
+      filters.limit = parsedLimit;
     }
-    if (req.query.offset) {
-      filters.offset = parseInt(req.query.offset) || 0;
+    if (hasOffset && hasLimit) {
+      filters.offset = parsedOffset;
     }
 
-    return Promise.resolve({ isCount: false, data: db.getAll(collection, filters) });
+    let data = db.getAll(collection, filters);
+    let total;
+    if (isPaginated) {
+      if (hasLimit) {
+        // Tổng số bản ghi khớp where/search (không tính limit/offset) để
+        // frontend dựng phân trang; getCollectionCount (action=count) vẫn
+        // trả cùng con số này khi gọi riêng.
+        total = db.countAll(collection, { where: filters.where, search: filters.search, excludeDeleted: filters.excludeDeleted });
+      } else {
+        // offset không kèm limit: db.getAll bỏ qua OFFSET khi không có LIMIT,
+        // nên cắt tại đây để giữ đúng contract (client cũ không gửi offset
+        // thì không đi vào nhánh này).
+        total = data.length;
+        if (hasOffset) data = data.slice(parsedOffset);
+      }
+    }
+
+    return Promise.resolve({ isCount: false, data, total });
   }).then(result => {
     if (result.isCount) {
       res.json({ success: true, count: result.count });
@@ -342,7 +400,14 @@ router.get('/:collection', requireAuth, (req, res) => {
         totalProfit,
       });
     } else {
-      res.json({ success: true, count: result.data.length, data: result.data });
+      // count giữ nguyên nghĩa cũ (số dòng của trang này); total chỉ xuất
+      // hiện khi client phân trang (limit/offset) — tương thích ngược.
+      res.json({
+        success: true,
+        count: result.data.length,
+        ...(result.total !== undefined ? { total: result.total } : {}),
+        data: result.data,
+      });
     }
   }).catch(e => {
     res.status(500).json({ error: e.message });
@@ -371,14 +436,24 @@ function cascadeDebtCleanup(collection, id, existingDoc) {
   return existingDoc?.customerId || (collection === 'customers' ? id : null);
 }
 
-// Recompute a customer's cached debt fields from their orders + payments
-function recalcCustomerDebt(customerId) {
-  const orders = (db.getAll('orders') || []).filter(o => o.customerId === customerId && o.status === 'Đơn chốt');
-  const payments = (db.getAll('payments') || []).filter(p => p.customerId === customerId);
+// Recompute a customer's cached debt fields from their orders + payments.
+// PERF-03: lọc bằng where theo index (customerId/status) ngay trong SQLite
+// thay vì quét toàn bảng. Không lọc ownerId để không sót đơn/phiếu thu cũ
+// thiếu ownerId (dữ liệu legacy). Công thức cộng/trừ giữ nguyên.
+function recalcCustomerDebt(customerId, ownerId) {
+  const orderWhere = [
+    { field: 'customerId', op: '==', value: customerId },
+    { field: 'status', op: '==', value: 'Đơn chốt' },
+  ];
+  const paymentWhere = [{ field: 'customerId', op: '==', value: customerId }];
+  const orders = db.getAll('orders', { where: orderWhere }) || [];
+  const payments = db.getAll('payments', { where: paymentWhere }) || [];
   const totalOrder = orders.reduce((s, o) => s + (Number(o.totalAmount) || Number(o.finalTotal) || Number(o.total) || 0), 0);
   const totalPaid = payments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
   const debt = totalOrder - totalPaid;
   const c = db.get('customers', customerId);
+  // Không ghi đè công nợ của khách thuộc shop khác.
+  if (c && ownerId && c.ownerId && c.ownerId !== ownerId) return;
   if (c) {
     db.update('customers', customerId, {
       debt,
@@ -669,6 +744,9 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
   const payloadHash = idempotencyDocId ? hashBatchOperations(operations) : '';
   const changedCollections = new Set();
   const afterCommit = [];
+  // TG-04: id các đơn cần báo Telegram sau khi transaction commit (Set để
+  // một đơn xuất hiện nhiều lần trong batch chỉ báo một lần).
+  const orderNotificationIds = new Set();
   let deduplicated = false;
 
   try {
@@ -690,6 +768,16 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
 
       const affectedCustomerIds = new Set();
 
+      // TG-04: chụp trạng thái đơn TRƯỚC batch để chỉ báo khi update chuyển
+      // sang 'Đơn chốt' mà trước batch chưa phải 'Đơn chốt' (kể cả khi batch
+      // đổi qua lại nhiều lần). Đọc trong transaction, trước mọi ghi.
+      const preBatchOrderStatus = new Map();
+      for (const op of operations) {
+        if (op?.type === 'update' && op?.collection === 'orders' && op?.id && !preBatchOrderStatus.has(op.id)) {
+          preBatchOrderStatus.set(op.id, db.getById('orders', op.id)?.status || null);
+        }
+      }
+
       for (const op of operations) {
         const { type, collection, id, data, precondition } = op;
         if (!collection || !type) continue;
@@ -703,7 +791,10 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
           } else if (collection === 'payments' && createData.customerId) {
             affectedCustomerIds.add(createData.customerId);
           }
-          db.create(collection, createData, id);
+          const createdDoc = db.create(collection, createData, id);
+          if (collection === 'orders' && createdDoc?.id) {
+            orderNotificationIds.add(createdDoc.id);
+          }
         } else if (type === 'update') {
           if (!id) continue;
           const existing = db.getById(collection, id);
@@ -752,6 +843,13 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
               if (existing.customerId) affectedCustomerIds.add(existing.customerId);
               if (updateData.customerId) affectedCustomerIds.add(updateData.customerId);
             }
+            if (
+              collection === 'orders' &&
+              updateData.status === 'Đơn chốt' &&
+              preBatchOrderStatus.get(id) !== 'Đơn chốt'
+            ) {
+              orderNotificationIds.add(id);
+            }
             db.update(collection, id, updateData);
           }
         } else if (type === 'delete') {
@@ -785,7 +883,7 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
 
       for (const cid of affectedCustomerIds) {
         if (cid && !String(cid).startsWith('guest_')) {
-          recalcCustomerDebt(cid);
+          recalcCustomerDebt(cid, ownerId);
           changedCollections.add('customers');
         }
       }
@@ -818,6 +916,23 @@ router.post('/_batch', requireAuth, writeLimiter, (req, res) => {
     }
 
     notifyOwnerDevices(ownerId, Array.from(changedCollections), req.headers['x-device-id'] || '');
+
+    // TG-04: báo Telegram từ backend sau khi commit thành công (không chặn
+    // response). Đọc lại đơn từ db để lấy bản sau commit khi operation chỉ
+    // chứa patch; đơn đã bị xoá trong cùng batch hoặc thuộc shop khác thì
+    // bỏ qua. Batch trùng idempotency đã return ở trên nên không báo lại.
+    for (const orderId of orderNotificationIds) {
+      try {
+        const orderDoc = db.getById('orders', orderId);
+        if (!orderDoc) continue;
+        if (orderDoc.ownerId && orderDoc.ownerId !== ownerId) continue;
+        dispatchNewOrderNotification(ownerId, orderDoc, 'batch').catch((err) => {
+          console.error('[data-api] Telegram order notification failed:', err?.message || err);
+        });
+      } catch (err) {
+        console.error('[data-api] Telegram order notification failed:', err?.message || err);
+      }
+    }
 
     res.json({ success: true, count: operations.length });
   } catch (err) {
@@ -917,7 +1032,7 @@ router.post('/approvals/:collection/:id/decision', requireAuth, (req, res) => {
       if (decision === 'approve') {
         softDeleteDoc(collection, id, existing, req);
         const customerId = cascadeDebtCleanup(collection, id, existing);
-        if (customerId) recalcCustomerDebt(customerId);
+        if (customerId) recalcCustomerDebt(customerId, req.verifiedOwnerId || existing.ownerId);
         invalidateCache(collection, req.verifiedOwnerId);
 
         const msg = `🗑️ <b>[DUNVEX BUILD] Admin đã đồng ý xoá</b>\n• Loại: <b>${label}</b>\n• Tên/Mã: <b>${title}</b>\n• Người duyệt: <b>${adminName}</b>\n• Trạng thái: <b>Đã chuyển vào Thùng rác</b>`;
@@ -1159,7 +1274,7 @@ router.delete('/:collection/:id', requireAuth, (req, res) => {
     softDeleteDoc(collection, id, existing, req);
 
     const customerId = cascadeDebtCleanup(collection, id, existing);
-    if (customerId) recalcCustomerDebt(customerId);
+    if (customerId) recalcCustomerDebt(customerId, req.verifiedOwnerId || existing.ownerId);
 
     invalidateCache(collection, req.verifiedOwnerId);
     notifyOwnerDevices(req.verifiedOwnerId || existing.ownerId, [collection], req.headers['x-device-id'] || '');

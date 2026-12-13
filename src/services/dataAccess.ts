@@ -33,6 +33,9 @@ import {
 } from './firebase';
 
 import { getOrderTimestamp } from '../utils/orderFilter';
+import { isNativeApp } from '../utils/platform';
+import * as api from './apiClient';
+import { FakeQueryDocSnapshot } from './fakeFirestore';
 
 // Type stubs for Firebase-compatible interfaces
 type Unsubscribe = () => void;
@@ -95,6 +98,41 @@ export function ownerQuery(
 
 // ─── Product Service ────────────────────────────────────────
 
+/**
+ * Phân trang thật trên VPS cho Web (thin client): chỉ kéo đúng 1 trang + count,
+ * không nạp toàn bộ collection vào ramStore rồi slice. App Native không dùng hàm này
+ * (giữ đường ramStore/offline hiện tại). Shape kết quả giữ nguyên như đường cũ;
+ * items đi qua FakeQueryDocSnapshot để createdAt/... vẫn là Timestamp-like như getDocs().
+ * Contract server: GET /api/data/:col?where=ownerId:==:<ownerId>&orderBy=createdAt:desc
+ * &limit=<pageSize>&offset=<offset>[&search=<keyword>] và count qua ?action=count.
+ */
+async function getPaginatedFromServer(
+  collectionName: string,
+  ownerId: string,
+  page: number,
+  pageSize: number,
+  searchKeyword?: string,
+): Promise<{ items: WithId<DocumentData>[]; totalItems: number; totalPages: number }> {
+  const offsetVal = (page - 1) * pageSize;
+  const where = [`ownerId:==:${ownerId}`];
+  const searchOption = searchKeyword ? { search: searchKeyword } : {};
+  const [docs, totalItems] = await Promise.all([
+    api.getCollection(collectionName, {
+      where,
+      orderBy: 'createdAt:desc',
+      limit: pageSize,
+      offset: offsetVal,
+      ...searchOption,
+    }),
+    api.getCollectionCount(collectionName, { where, ...searchOption }),
+  ]);
+  return {
+    items: docs.map((d) => withId<DocumentData>(new FakeQueryDocSnapshot(collectionName, d))),
+    totalItems,
+    totalPages: Math.ceil(totalItems / pageSize),
+  };
+}
+
 export const productService = {
   /** Lắng nghe products của owner (có limit an toàn, mặc định 2000) */
   listenByOwner(ownerId: string, onData: (products: WithId<DocumentData>[]) => void, onError?: (err: Error) => void, maxResults = 999999): Unsubscribe {
@@ -114,6 +152,9 @@ export const productService = {
     pageSize: number = 50,
     searchKeyword?: string
   ): Promise<{ items: WithId<DocumentData>[]; totalItems: number; totalPages: number }> {
+    if (!isNativeApp()) {
+      return getPaginatedFromServer('products', ownerId, page, pageSize, searchKeyword);
+    }
     const offsetVal = (page - 1) * pageSize;
     const constraints: any[] = [
       where('ownerId', '==', ownerId),
@@ -236,6 +277,9 @@ export const orderService = {
     pageSize: number = 50,
     searchKeyword?: string
   ): Promise<{ items: WithId<DocumentData>[]; totalItems: number; totalPages: number }> {
+    if (!isNativeApp()) {
+      return getPaginatedFromServer('orders', ownerId, page, pageSize, searchKeyword);
+    }
     const offsetVal = (page - 1) * pageSize;
     const constraints: any[] = [
       where('ownerId', '==', ownerId),
@@ -326,6 +370,9 @@ export const customerService = {
     pageSize: number = 50,
     searchKeyword?: string
   ): Promise<{ items: WithId<DocumentData>[]; totalItems: number; totalPages: number }> {
+    if (!isNativeApp()) {
+      return getPaginatedFromServer('customers', ownerId, page, pageSize, searchKeyword);
+    }
     const offsetVal = (page - 1) * pageSize;
     const constraints: any[] = [
       where('ownerId', '==', ownerId),

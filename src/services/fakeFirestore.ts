@@ -363,16 +363,21 @@ if (typeof window !== 'undefined') {
   window.addEventListener('collection_changed', (e: any) => {
     const col = e.detail?.collection;
     if (!col || !ramStore.isCollectionInitialized(col)) return;
-    if (isNativeApp() && ['local', 'sync'].includes(e.detail?.source)) return;
+    // Ghi cục bộ: ramStore đã được cập nhật + notify listener UI ngay tại thời điểm ghi
+    // (setDocument/updateDocument/deleteDocument/loadDocuments), nên không kéo lại
+    // limit=10000 từ VPS. Sự kiện window vẫn được dispatch cho các listener khác.
+    if (e.detail?.source === 'local') return;
+    if (isNativeApp() && e.detail?.source === 'sync') return;
 
     if (refreshTimeouts.has(col)) {
       clearTimeout(refreshTimeouts.get(col));
     }
 
+    // Debounce 900ms để gom thay đổi liên tiếp từ thiết bị khác (SSE), tránh bão GET limit=10000.
     refreshTimeouts.set(col, setTimeout(() => {
       refreshTimeouts.delete(col);
       refreshCollection(col).catch(() => {});
-    }, 150));
+    }, 900));
   });
 }
 
@@ -1060,14 +1065,65 @@ export class FakeQuerySnapshot<T = any> {
   }
 }
 
-// Helper: Chuyển đổi chuỗi ngày ISO về dạng mock Firebase Timestamp để tương thích với UI cũ
+// Helper: Chuyển đổi chuỗi ngày ISO về dạng mock Firebase Timestamp để tương thích với UI cũ.
+// Cache theo reference object bằng WeakMap. ramStore luôn thay document bằng object mới
+// (setDocument/updateDocument/loadDocuments dùng spread), không mutate tại chỗ; tuy vậy
+// cache vẫn validate shallow từng node + node con trước khi tái sử dụng, nên nếu object
+// bị mutate tại chỗ ở bất kỳ độ sâu nào thì node đó được convert lại thay vì trả dữ liệu cũ.
+// Khi cache hit thật: không Date.parse lại và giữ nguyên identity của object đã convert.
+const convertedDatesCache = new WeakMap<object, { converted: any; keys: string[] | null; values: any[] }>();
+
+function isDateStringField(k: string): boolean {
+  return k === 'createdAt' || k === 'updatedAt' || k === 'timestamp' || k === 'lastActive' || k === 'checkInAt' || k === 'checkOutAt' || k.endsWith('At');
+}
+
+function isDateObjectField(k: string): boolean {
+  return k === 'createdAt' || k === 'updatedAt' || k === 'timestamp' || k === 'lastActive';
+}
+
 function convertDates(obj: any): any {
   if (!obj || typeof obj !== 'object') return obj;
-  if (Array.isArray(obj)) return obj.map(convertDates);
+
+  const cached = convertedDatesCache.get(obj);
+
+  if (Array.isArray(obj)) {
+    if (
+      cached &&
+      cached.values.length === obj.length &&
+      obj.every((v, i) => Object.is(v, cached.values[i])) &&
+      obj.every((v, i) => !v || typeof v !== 'object' || convertDates(v) === cached.converted[i])
+    ) {
+      return cached.converted;
+    }
+    const converted = obj.map(convertDates);
+    convertedDatesCache.set(obj, { converted, keys: null, values: [...obj] });
+    return converted;
+  }
+
+  const entries = Object.entries(obj);
+  if (
+    cached &&
+    cached.keys !== null &&
+    cached.keys.length === entries.length &&
+    entries.every(([k, v], i) => k === cached.keys![i] && Object.is(v, cached.values[i])) &&
+    entries.every(([k, v]) => {
+      if (!v || typeof v !== 'object') return true;
+      if (isDateObjectField(k) && !Array.isArray(v)) {
+        const rec = v as Record<string, number>;
+        const sec = rec._seconds ?? rec.seconds;
+        const ns = rec._nanoseconds ?? rec.nanoseconds ?? 0;
+        if (sec === undefined || sec === null) return cached.converted[k] === v;
+        return cached.converted[k]?.seconds === sec && cached.converted[k]?.nanoseconds === ns;
+      }
+      return convertDates(v) === cached.converted[k];
+    })
+  ) {
+    return cached.converted;
+  }
 
   const result: any = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (typeof v === 'string' && (k === 'createdAt' || k === 'updatedAt' || k === 'timestamp' || k === 'lastActive' || k === 'checkInAt' || k === 'checkOutAt' || k.endsWith('At'))) {
+  for (const [k, v] of entries) {
+    if (typeof v === 'string' && isDateStringField(k)) {
       const ms = Date.parse(v);
       if (!isNaN(ms)) {
         result[k] = {
@@ -1079,7 +1135,7 @@ function convertDates(obj: any): any {
       } else {
         result[k] = v;
       }
-    } else if (v && typeof v === 'object' && !Array.isArray(v) && (k === 'createdAt' || k === 'updatedAt' || k === 'timestamp' || k === 'lastActive')) {
+    } else if (v && typeof v === 'object' && !Array.isArray(v) && isDateObjectField(k)) {
       const rec = v as Record<string, number>;
       const sec = rec._seconds ?? rec.seconds;
       const ns = rec._nanoseconds ?? rec.nanoseconds ?? 0;
@@ -1098,6 +1154,11 @@ function convertDates(obj: any): any {
       result[k] = convertDates(v);
     }
   }
+  convertedDatesCache.set(obj, {
+    converted: result,
+    keys: entries.map(([k]) => k),
+    values: entries.map(([, v]) => v),
+  });
   return result;
 }
 

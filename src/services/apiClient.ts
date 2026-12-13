@@ -57,12 +57,19 @@ export async function logoutSQLiteSession() {
       });
     }
   } finally {
+    disconnectSSE();
     clearSQLiteSession();
   }
 }
 
-async function apiFetch<T = any>(url: string, options: RequestInit = {}): Promise<T> {
+type ApiFetchOptions = RequestInit & {
+  /** Timeout mặc định 15s. Truyền số lớn hơn cho upload/batch lớn, hoặc null để tắt timeout. */
+  timeoutMs?: number | null;
+};
+
+async function apiFetch<T = any>(url: string, options: ApiFetchOptions = {}): Promise<T> {
   const token = getSessionToken();
+  const { timeoutMs = 15000, signal: callerSignal, ...fetchOptions } = options;
 
   const buildHeaders = () => {
     const headers: Record<string, string> = {
@@ -75,27 +82,51 @@ async function apiFetch<T = any>(url: string, options: RequestInit = {}): Promis
     return headers;
   };
 
-  let res = await fetch(url, {
-    ...options,
-    cache: 'no-store',
-    headers: buildHeaders()
-  });
-
-  if (res.status === 401 && token) {
-    clearSQLiteSession();
+  // Kết hợp signal của caller với timeout nội bộ, không ghi đè signal caller truyền vào.
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort((callerSignal as any)?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      onCallerAbort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
   }
+  const timeoutId = timeoutMs === null || timeoutMs <= 0
+    ? null
+    : setTimeout(() => {
+        const timeoutError: any = new Error(`API request timed out after ${timeoutMs}ms`);
+        timeoutError.name = 'TimeoutError';
+        controller.abort(timeoutError);
+      }, timeoutMs);
 
-  if (!res.ok) {
-    const errBody = await res.json().catch(() => ({ error: res.statusText }));
-    const error: any = new Error(errBody.error || `API Error: ${res.status}`);
-    error.status = res.status;
-    if (errBody.code) error.code = errBody.code;
-    throw error;
+  try {
+    const res = await fetch(url, {
+      ...fetchOptions,
+      cache: 'no-store',
+      headers: buildHeaders(),
+      signal: controller.signal,
+    });
+
+    if (res.status === 401 && token) {
+      clearSQLiteSession();
+    }
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({ error: res.statusText }));
+      const error: any = new Error(errBody.error || `API Error: ${res.status}`);
+      error.status = res.status;
+      if (errBody.code) error.code = errBody.code;
+      throw error;
+    }
+
+    const json = await res.json();
+    if (json.error) throw new Error(json.error);
+    return json as T;
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
   }
-
-  const json = await res.json();
-  if (json.error) throw new Error(json.error);
-  return json as T;
 }
 
 // ─── Collection API (Firestore-compatible interface) ───────
@@ -140,7 +171,11 @@ export async function getCollection(
   }
   const qs = params.toString();
   const url = `${API_BASE}/${collection}${qs ? '?' + qs : ''}`;
-  const result = await apiFetch<ApiQueryResult>(url);
+  // Kéo cả bảng (refresh limit=10000, xuất Excel) trên mạng yếu cần lâu hơn
+  // trần 15s mặc định; phân trang nhỏ vẫn giữ 15s để không treo giao diện.
+  const result = await apiFetch<ApiQueryResult>(url, {
+    timeoutMs: options?.limit && options.limit >= 1000 ? 60000 : undefined,
+  });
   return result.data || [];
 }
 
@@ -211,7 +246,7 @@ export async function getDocument(collection: string, id: string): Promise<ApiDo
 export function localInvalidate(collection: string) {
   try {
     triggerCollectionReload(collection);
-    window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection } }));
+    window.dispatchEvent(new CustomEvent('collection_changed', { detail: { collection, source: 'local' } }));
   } catch (e) {
     console.warn('Failed to dispatch local collection_changed event', e);
   }
@@ -457,6 +492,8 @@ export async function batchWrite(
 
   const result = await apiFetch(`${API_BASE}/_batch`, {
     method: 'POST',
+    // Batch lớn (import/lên đơn nhiều dòng) được phép lâu hơn timeout mặc định 15s.
+    timeoutMs: 60000,
     headers,
     body: JSON.stringify({
       operations,
@@ -501,30 +538,64 @@ const docListeners = new Map<string, {
 
 let sseConnection: AbortController | null = null;
 let isConnecting = false;
+let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let sseBackoffMs = 5000;
+let sseGeneration = 0;
+let sseLogoutListenerRegistered = false;
+
+/** Ngắt SSE ngay (logout) và hủy lịch reconnect đang chờ. */
+export function disconnectSSE() {
+  sseGeneration += 1;
+  if (sseReconnectTimer !== null) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  sseBackoffMs = 5000;
+  const connection = sseConnection;
+  sseConnection = null;
+  isConnecting = false;
+  connection?.abort();
+}
+
+function registerSSELogoutListenerOnce() {
+  if (sseLogoutListenerRegistered || typeof window === 'undefined') return;
+  sseLogoutListenerRegistered = true;
+  window.addEventListener('dunvex_logout', disconnectSSE);
+}
 
 export async function setupSSE() {
+  registerSSELogoutListenerOnce();
   if (sseConnection || isConnecting) return;
-  isConnecting = true;
-  
+  // Đã logout (không có session token) thì không kết nối và không retry.
   const token = getSessionToken();
+  if (!token) return;
+  if (sseReconnectTimer !== null) {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+  }
+  isConnecting = true;
+  const generation = sseGeneration;
 
   const abortController = new AbortController();
   sseConnection = abortController;
 
   const url = `${API_BASE}/stream`;
   const headers: Record<string, string> = getAuthHeaders();
-  if (token) {
-    headers['Authorization'] = `Bearer ${token}`;
-  }
+  headers['Authorization'] = `Bearer ${token}`;
 
   try {
     const response = await fetch(url, {
       headers,
       signal: abortController.signal,
     });
+    if (!response.ok) {
+      throw new Error(`SSE stream failed: ${response.status}`);
+    }
     if (!response.body) {
       throw new Error('SSE stream has no response body');
     }
+    // Kết nối thành công: reset exponential backoff về 5s.
+    sseBackoffMs = 5000;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
 
@@ -552,12 +623,23 @@ export async function setupSSE() {
   } catch (err) {
     // fetch failed or stream errored — will reconnect in finally
   } finally {
-    isConnecting = false;
+    const isCurrentGeneration = generation === sseGeneration;
+    if (isCurrentGeneration) {
+      isConnecting = false;
+    }
     if (sseConnection === abortController) {
       sseConnection = null;
     }
-    // Reconnect after 5s on ANY disconnect (error, clean close, or no body)
-    setTimeout(setupSSE, 5000);
+    // Không reconnect khi đã disconnectSSE()/logout, hoặc khi không còn session token.
+    // Ngược lại reconnect với exponential backoff 5s -> 10s -> 20s -> tối đa 30s.
+    if (isCurrentGeneration && getSessionToken()) {
+      const delayMs = sseBackoffMs;
+      sseBackoffMs = Math.min(sseBackoffMs * 2, 30000);
+      sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null;
+        void setupSSE();
+      }, delayMs);
+    }
   }
 }
 
@@ -760,6 +842,8 @@ export async function uploadImageApi(
   const url = apiUrl('/api/upload');
   return apiFetch<UploadImageResult>(url, {
     method: 'POST',
+    // Ảnh base64 lớn trên mạng yếu cần lâu hơn timeout mặc định 15s.
+    timeoutMs: 120000,
     body: JSON.stringify({ imageBase64, fileName, folder }),
   });
 }

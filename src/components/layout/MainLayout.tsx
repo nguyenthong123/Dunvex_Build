@@ -26,6 +26,9 @@ const MainLayout: React.FC<MainLayoutProps> = ({ children }) => {
 	const [isRefreshingLicense, setIsRefreshingLicense] = useState(false);
 
 	useEffect(() => {
+		// PERF-09 / Platform Isolation: license offline chỉ dành cho App Native,
+		// Web không subscribe licenseService.
+		if (!isNativeApp()) return;
 		const unsub = licenseService.subscribe((status) => {
 			setLicenseStatus(status);
 		});

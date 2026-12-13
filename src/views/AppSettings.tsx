@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { auth, db, doc, getDoc, setDoc, onSnapshot, collection, addDoc, serverTimestamp } from '../services/firebase';
+import { auth, db, doc, getDoc, onSnapshot, collection, addDoc, serverTimestamp } from '../services/firebase';
+import { refreshCollection } from '../services/fakeFirestore';
 import { logoutSQLiteSession, apiUrl } from '../services/apiClient';
 import { useTheme } from '../context/ThemeContext';
 import { Moon, Sun, Globe, Bell, LogOut, User, HelpCircle, Key, Copy, Check, RefreshCw, Link, Send, Save, Download, Lock, RefreshCcw, ShoppingBag, Calendar, Clock, MapPin, DollarSign, FileText, Zap } from 'lucide-react';
@@ -187,20 +188,10 @@ const AppSettings = () => {
 			});
 			const data = await res.json();
 			if (data.success) {
-				// Cập nhật Firebase
-				const { doc: d, setDoc: sd } = await import('../services/firebase');
-				await sd(d(db, 'api_keys', owner.ownerId), {
-					telegramBotToken: telegramBotToken.trim(),
-					telegramGroupChatId: telegramChatId.trim().startsWith('-') ? telegramChatId.trim() : '',
-					telegramChatId: !telegramChatId.trim().startsWith('-') ? telegramChatId.trim() : '',
-					notifyNewOrder,
-					notifyEodReport,
-					notifyAttendance,
-					notifySiteCheckin,
-					notifyDebtPayment,
-					notifyLeaveRequest,
-					updatedAt: new Date().toISOString()
-				}, { merge: true });
+				// TG-03: server /api/setup-telegram đã lưu vào đúng bản ghi api_keys;
+				// không setDoc thêm vào api_keys/{ownerId} (tạo bản ghi thứ 2 thiếu enabled).
+				// Chỉ làm mới RAM client, lỗi refresh không đổi kết quả thành công.
+				refreshCollection('api_keys').catch(() => {});
 				showToast(data.message || 'Đã lưu cấu hình kết nối và các luồng thông báo thành công!', 'success');
 			} else {
 				showToast(data.error || 'Lỗi kết nối Telegram', 'error');

@@ -13,7 +13,6 @@ import { auth } from './services/firebase';
 import { apiUrl, setApiCredentials, setupSSE } from './services/apiClient';
 import { clearSQLiteSession, getSessionToken } from './services/sqliteSession';
 import { syncEngine } from './services/syncEngine';
-import { ramStore } from './services/ramStore';
 import { refreshCollection } from './services/fakeFirestore';
 import { useSwipeBack } from './hooks/useSwipeBack';
 import { routeModules } from './routeModules';
@@ -196,11 +195,14 @@ function App() {
           setCurrentUser(verifiedSession);
         }
 
-        // Trên Web: nếu ownerId thay đổi hoặc các bảng chính đang rỗng, kéo lại từ VPS SQLite
+        // PERF-04 (Web): chỉ preload 5 bảng chính khi ownerId thực sự thay đổi
+        // so với session trước. F5 cùng ownerId không bắn 5 request limit=10000;
+        // màn hình đầu tự nạp đúng collection cần qua ensureCollectionInRAM
+        // (useOrders/useProducts/useOwner). App Native giữ nguyên offline-first.
         if (!isNativeApp()) {
-          const mainCollections = ['orders', 'products', 'customers', 'settings', 'users'];
-          const hasEmptyCollection = mainCollections.some(col => ramStore.getCollectionMap(col).size === 0);
-          if (hasEmptyCollection) {
+          const previousOwnerId = currentSession?.ownerId || currentSession?.uid || null;
+          if (previousOwnerId !== resolvedOwnerId) {
+            const mainCollections = ['orders', 'products', 'customers', 'settings', 'users'];
             mainCollections.forEach(col => {
               refreshCollection(col).catch(() => {});
             });

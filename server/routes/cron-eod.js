@@ -1,5 +1,5 @@
 import * as db from '../db.js';
-import { sendTelegramMessage } from '../telegram-helper.js';
+import { sendTelegramMessage, resolveTelegramCredentials } from '../telegram-helper.js';
 
 async function handler(req, res) {
   const cronSecret = process.env.CRON_SECRET;
@@ -86,8 +86,16 @@ async function handler(req, res) {
 
     // Hỗ trợ n8n EOD workflow: action=list_owners
     if (req.query?.action === 'list_owners') {
+      const seenOwners = new Set();
       const activeOwners = allKeys
-        .filter(k => k.telegramBotToken && k.telegramGroupChatId && k.enabled !== false && k.notifyEodReport !== false)
+        .filter(k => k.telegramBotToken && k.telegramGroupChatId && k.telegramEnabled !== false
+          && (k.enabled !== false || k.telegramEnabled === true) && k.notifyEodReport !== false)
+        .filter(k => {
+          const oId = k.ownerId || k.id;
+          if (!oId || seenOwners.has(oId)) return false;
+          seenOwners.add(oId);
+          return true;
+        })
         .map(k => {
           const oId = k.ownerId || k.id;
           const p = db.get('profiles', oId);
@@ -107,14 +115,24 @@ async function handler(req, res) {
       ? allKeys.filter(k => (k.ownerId === targetOwnerId || k.id === targetOwnerId))
       : allKeys;
 
-    for (const keyDoc of filteredKeys) {
+    // Dedup theo ownerId: mỗi owner chỉ xét 1 bản ghi credentials đại diện
+    // (resolveTelegramCredentials), bản ghi trùng không gửi sót/gửi trùng
+    // và telegramEnabled === false chặn cả fallback settings.
+    const ownerIds = [...new Set(filteredKeys.map(k => k.ownerId || k.id).filter(Boolean))];
+    if (targetOwnerId && ownerIds.length === 0) ownerIds.push(targetOwnerId);
+    const representativeKeys = ownerIds
+      .map(oId => resolveTelegramCredentials(oId))
+      .filter(Boolean);
+
+    for (const keyDoc of representativeKeys) {
       const ownerId = keyDoc.ownerId || keyDoc.id;
       const botToken = keyDoc.telegramBotToken;
       // 🎯 Ưu tiên gửi vào nhóm Telegram, fallback về chat cá nhân nếu không có nhóm
       const chatId = keyDoc.telegramGroupChatId || keyDoc.telegramChatId;
-      const enabled = keyDoc.enabled !== false;
+      const enabled = keyDoc.enabled !== false || keyDoc.telegramEnabled === true;
       const notifyEod = keyDoc.notifyEodReport !== false;
 
+      if (keyDoc.telegramEnabled === false) continue;
       if (!botToken || !chatId || !enabled || !notifyEod) continue;
 
 
@@ -318,58 +336,8 @@ async function handler(req, res) {
         });
       }
 
-      // DeepSeek AI for greeting/closing
-      const prompt = `Bạn là trợ lý AI (Telegram Bot) của phần mềm Dunvex Build, phục vụ sếp: ${adminName}.
-Nhiệm vụ: Viết 1 LỜI CHÀO mở đầu và 1 LỜI KẾT cho báo cáo cuối ngày.
-
-Thông tin tham khảo (KHÔNG viết lại số liệu, phần số liệu sẽ được chèn tự động):
-- Doanh thu hôm nay: ${totalRevenue.toLocaleString("vi-VN")} đ
-- Số đơn hàng: ${ownerOrders.length}
-- Số khách đang nợ: ${debtors.length}
-
-YÊU CẦU:
-1. Dùng emoji phù hợp, lời văn kính trọng, thân thiện và động viên tinh thần.
-2. BẮT BUỘC dùng HTML TAGS (Ví dụ: <b>chữ đậm</b>, <i>chữ nghiêng</i>).
-3. TUYỆT ĐỐI KHÔNG DÙNG MARKDOWN (không dùng dấu * hay ** hay #).
-4. TUYỆT ĐỐI KHÔNG liệt kê lại số liệu hay số tiền cụ thể.
-5. Trả về ĐÚNG 2 dòng, phân cách bằng |||:
-   Dòng 1: Lời chào mở đầu (1-2 câu)
-   Dòng 2: Lời kết động viên (1-2 câu)
-Ví dụ: 🌙 Chào sếp ${adminName}! Dưới đây là báo cáo cuối ngày ạ!|||💪 Chúc sếp nghỉ ngơi thật tốt, ngày mai tiếp tục chinh phục nhé! 🚀`;
-
-      let greeting = `🌙 Chào sếp ${adminName}! Dưới đây là báo cáo cuối ngày ạ!`;
-      let closing = `💪 Chúc sếp nghỉ ngơi thật tốt! 🚀`;
-
-      const deepseekApiKey = process.env.DEEPSEEK_API_KEY || "sk-5ced935df4be41938479954151790443";
-      try {
-        if (deepseekApiKey) {
-          const aiRes = await fetch("https://api.deepseek.com/chat/completions", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": `Bearer ${deepseekApiKey}`
-            },
-            body: JSON.stringify({
-              model: "deepseek-chat",
-              messages: [{ role: "user", content: prompt }],
-              temperature: 0.3
-            })
-          });
-          if (aiRes.ok) {
-            const aiData = await aiRes.json();
-            const aiText = aiData.choices?.[0]?.message?.content?.trim() || "";
-            const parts = aiText.split("|||");
-            if (parts.length >= 2) {
-              greeting = parts[0].trim();
-              closing = parts[1].trim();
-            } else if (aiText) {
-              greeting = aiText;
-            }
-          }
-        }
-      } catch (e) {
-        console.warn("DeepSeek greeting generation notice:", e.message);
-      }
+      const greeting = `🌙 Chào sếp ${adminName}! Dưới đây là báo cáo cuối ngày ạ!`;
+      const closing = `💪 Chúc sếp nghỉ ngơi thật tốt! 🚀`;
 
       const reportText = `${greeting}
 ${dataSection}
@@ -409,8 +377,8 @@ ${closing}`;
         }
       }
 
-      // ⏱️ PHÂN TẢI THÔNG MINH (Pacing Delay): Nghỉ 1s giữa các admin để tránh bị Telegram / DeepSeek Rate Limit khi có nhiều tài khoản
-      if (filteredKeys.length > 1) {
+      // ⏱️ PHÂN TẢI THÔNG MINH (Pacing Delay): Nghỉ 1s giữa các admin để tránh bị Telegram Rate Limit khi có nhiều tài khoản
+      if (representativeKeys.length > 1) {
         await new Promise(resolve => setTimeout(resolve, 1000));
       }
     }

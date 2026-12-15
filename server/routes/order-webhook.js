@@ -76,13 +76,27 @@ async function handler(req, res) {
     for (const item of body.items) {
       let matched = null;
 
-      const pId = item.productId || item.id;
+      const pId = String(item.productId || item.id || '').trim();
+      const rawSku = String(item.sku || '').trim();
       const rawName = (item.productName || item.name || '').trim();
 
       if (pId) {
-        matched = allProducts.find(p => p.id === pId || p.sku === pId);
+        matched = allProducts.find(p => p.id === pId) || null;
       }
-      if (!matched && rawName) {
+      if (!matched && (rawSku || pId)) {
+        const skuCandidate = rawSku || pId;
+        const skuMatches = allProducts.filter(p => String(p.sku || '').trim() === skuCandidate);
+        if (skuMatches.length > 1) {
+          return res.status(400).json({
+            error: `SKU "${skuCandidate}" bị trùng (${skuMatches.length} sản phẩm). Vui lòng truyền productId chính xác.`,
+            code: 'AMBIGUOUS_SKU'
+          });
+        }
+        if (skuMatches.length === 1) {
+          matched = skuMatches[0];
+        }
+      }
+      if (!matched && !pId && !rawSku && rawName) {
         const lower = rawName.toLowerCase();
         matched = allProducts.find(p => (p.name || '').toLowerCase().trim() === lower);
         if (!matched) {
@@ -359,39 +373,109 @@ async function handler(req, res) {
       order_category: items[0]?.category || ''
     };
 
-    const order = db.create('orders', orderData);
-    const orderId = order.id;
+    const externalOrderId = String(
+      body.externalOrderId ||
+      body.orderCode ||
+      body.externalId ||
+      body.idempotencyKey ||
+      req.headers['x-idempotency-key'] ||
+      ''
+    ).trim();
+    const idempotencyDocId = externalOrderId ? `webhook_order:${ownerId}:${externalOrderId}` : '';
 
-    // Cập nhật stock sản phẩm
-    for (const item of items) {
-      const product = allProducts.find(p => p.id === item.productId);
-      if (product) {
-        const newStock = Math.max(0, (Number(product.stock) || 0) - item.qty);
-        db.update('products', item.productId, { stock: newStock, updatedAt: now() });
+    let order = null;
+    let orderId = '';
+    let deduplicated = false;
+
+    db.withTransaction(() => {
+      if (idempotencyDocId) {
+        const existingKey = db.getById('idempotency_keys', idempotencyDocId);
+        if (existingKey) {
+          deduplicated = true;
+          orderId = existingKey.orderId || '';
+          return;
+        }
       }
+
+      if (externalOrderId) {
+        orderData.externalOrderId = externalOrderId;
+      }
+
+      order = db.create('orders', orderData);
+      orderId = order.id;
+
+      // Cập nhật stock sản phẩm (cho phép tồn âm theo chính sách) + ghi inventory_logs trong cùng transaction
+      items.forEach((item, idx) => {
+        const product = db.getById('products', item.productId);
+        if (product && product.ownerId === ownerId) {
+          const currentStock = Number(product.stock) || 0;
+          const qty = Number(item.qty) || 0;
+          const newStock = Math.round((currentStock - qty + Number.EPSILON) * 1000) / 1000;
+          const ts = now();
+          db.update('products', item.productId, { stock: newStock, updatedAt: ts });
+          db.create('inventory_logs', {
+            ownerId,
+            productId: item.productId,
+            productName: product.name || item.name || '',
+            sku: product.sku || '',
+            type: 'out',
+            direction: 'out',
+            referenceType: 'order',
+            referenceId: orderId,
+            orderId,
+            qty,
+            unit: product.unit || item.unit || 'Cái',
+            stockBefore: currentStock,
+            stockAfter: newStock,
+            source: 'webhook',
+            idempotencyKey: externalOrderId
+              ? `webhook_order:${ownerId}:${externalOrderId}:item:${idx}`
+              : `webhook_order:${orderId}:item:${idx}`,
+            createdAt: ts
+          });
+        }
+      });
+
+      // Cập nhật công nợ và thống kê khách hàng
+      if (customerId) {
+        const cust = db.get('customers', customerId);
+        if (cust) {
+          const currentDebt = Number(cust.debt || cust.totalDebt || 0) + debtAmount;
+          const totalOrders = Number(cust.totalOrders || 0) + 1;
+          const totalOrdersAmount = Number(cust.totalOrdersAmount || 0) + totalAmount;
+          const totalPaymentsAmount = Number(cust.totalPaymentsAmount || 0) + paidAmount;
+          db.update('customers', customerId, {
+            debt: currentDebt,
+            totalDebt: currentDebt,
+            totalOrders,
+            totalOrdersAmount,
+            totalPaymentsAmount,
+            updatedAt: now()
+          });
+        }
+      }
+
+      if (idempotencyDocId) {
+        db.create('idempotency_keys', {
+          ownerId,
+          key: externalOrderId,
+          orderId,
+          createdAt: now()
+        }, idempotencyDocId);
+      }
+    });
+
+    if (deduplicated) {
+      return res.status(200).json({
+        success: true,
+        deduplicated: true,
+        orderId,
+        customerId: customerId || null
+      });
     }
 
-    // Cập nhật công nợ và thống kê khách hàng
-    if (customerId) {
-      const cust = db.get('customers', customerId);
-      if (cust) {
-        const currentDebt = Number(cust.debt || cust.totalDebt || 0) + debtAmount;
-        const totalOrders = Number(cust.totalOrders || 0) + 1;
-        const totalOrdersAmount = Number(cust.totalOrdersAmount || 0) + totalAmount;
-        const totalPaymentsAmount = Number(cust.totalPaymentsAmount || 0) + paidAmount;
-        db.update('customers', customerId, {
-          debt: currentDebt,
-          totalDebt: currentDebt,
-          totalOrders,
-          totalOrdersAmount,
-          totalPaymentsAmount,
-          updatedAt: now()
-        });
-      }
-    }
-
-    // Telegram notification
-    if (keyDoc.notifyNewOrder !== false) {
+    // Telegram notification (công tắc tổng telegramEnabled chặn cả fallback trực tiếp)
+    if (keyDoc.telegramEnabled !== false && keyDoc.notifyNewOrder !== false) {
       try {
         await dispatchNewOrderNotification(ownerId, order, 'webhook');
       } catch (teleErr) {

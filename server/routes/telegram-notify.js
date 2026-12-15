@@ -11,7 +11,7 @@ function safeErrorMessage(error, botToken) {
 async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   
   if (req.method === "OPTIONS") {
     return res.status(200).end();
@@ -25,26 +25,38 @@ async function handler(req, res) {
     if (!ownerId) {
       return res.status(400).json({ error: "Missing ownerId" });
     }
+    // Test thủ công phải báo lỗi rõ; event tự động sau khi đã tắt/xoá
+    // Telegram thì bỏ qua lặng lẽ (200 skipped), không spam 403.
+    const isTest = req.body?.isTest === true || eventType === 'test';
+    const skipped = (reason) => res.status(200).json({ success: true, skipped: true, reason });
 
-    // Cùng logic tìm credentials với telegram-helper: api_keys theo index
-    // ownerId + id === ownerId, ưu tiên token & enabled === true, rồi token
-    // & enabled !== false, fallback settings/{ownerId}. Không quét toàn bảng.
+    // Cùng logic tìm credentials với telegram-helper: telegramEnabled
+    // độc lập với API Key, tắt là không fallback settings. Không quét toàn bảng.
     const keyDoc = resolveTelegramCredentials(ownerId);
     if (!keyDoc) {
+      if (!isTest) return skipped('Chưa kết nối Telegram');
       return res.status(403).json({ success: false, error: "Owner API keys not found" });
+    }
+
+    if (keyDoc.telegramEnabled === false) {
+      if (!isTest) return skipped('Thông báo Telegram đang tắt');
+      return res.status(400).json({ success: false, error: 'Thông báo Telegram đang tắt' });
     }
 
     const botToken = keyDoc.telegramBotToken;
     const chatId = keyDoc.telegramGroupChatId || keyDoc.telegramChatId;
 
-    // Chỉ chặn khi enabled === false; enabled undefined vẫn gửi.
-    if (keyDoc.enabled === false) {
+    // API Key tắt chỉ chặn bản ghi cũ chưa bật Telegram tường minh.
+    if (keyDoc.enabled === false && keyDoc.telegramEnabled !== true) {
+      if (!isTest) return skipped('Chưa kết nối Telegram');
       return res.status(403).json({ success: false, error: "Invalid or disabled bot token" });
     }
     if (!botToken) {
+      if (!isTest) return skipped('Chưa kết nối Telegram');
       return res.status(403).json({ success: false, error: "Chưa cấu hình Telegram Bot Token" });
     }
     if (!chatId) {
+      if (!isTest) return skipped('Chưa kết nối Telegram');
       return res.status(400).json({ success: false, error: "Chưa cấu hình Telegram Group Chat ID" });
     }
 

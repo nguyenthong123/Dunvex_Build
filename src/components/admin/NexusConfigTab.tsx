@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { CreditCard, Crown, Clock, CheckCircle2, Zap, Rocket, Shield, Download, Database, Activity, Bot, RefreshCw, Send, Cloud, ExternalLink, Play } from 'lucide-react';
+import { CreditCard, Crown, Clock, CheckCircle2, Zap, Rocket, Shield, Download, Database, Activity, Bot, RefreshCw, Send, Cloud, ExternalLink, Play, Trash2 } from 'lucide-react';
 import { useToast } from '../shared/Toast';
 import { apiUrl } from '../../services/apiClient';
+import { getSessionToken } from '../../services/sqliteSession';
 
 const VIETNAM_BANKS = [
 	{ id: "VCB", name: "Vietcombank (VCB)" },
@@ -73,12 +74,22 @@ export function NexusConfigTab({
 
 	// n8n Super Admin AI Agent State
 	const [nexusAgentUrl, setNexusAgentUrl] = useState(() => {
-		return systemConfig?.nexus_agent_webhook_url || localStorage.getItem('nexus_agent_webhook_url') || 'https://34-169-201-51.sslip.io/webhook/nexus-agent';
+		// Đã xoá rỗng ("") là trạng thái hợp lệ: không tự điền lại URL hardcode.
+		if (systemConfig?.nexus_agent_webhook_url !== undefined && systemConfig?.nexus_agent_webhook_url !== null) {
+			return systemConfig.nexus_agent_webhook_url;
+		}
+		const storedUrl = localStorage.getItem('nexus_agent_webhook_url');
+		return storedUrl !== null ? storedUrl : '';
 	});
 	const [agentChatId, setAgentChatId] = useState(() => {
-		return systemConfig?.nexus_agent_chat_id || localStorage.getItem('nexus_agent_chat_id') || '';
+		if (systemConfig?.nexus_agent_chat_id !== undefined && systemConfig?.nexus_agent_chat_id !== null) {
+			return systemConfig.nexus_agent_chat_id;
+		}
+		const storedChatId = localStorage.getItem('nexus_agent_chat_id');
+		return storedChatId !== null ? storedChatId : '';
 	});
 	const [isSavingAgent, setIsSavingAgent] = useState(false);
+	const [showConfirmDeleteAgent, setShowConfirmDeleteAgent] = useState(false);
 	const [isTestingAgent, setIsTestingAgent] = useState(false);
 	const [agentTestResponse, setAgentTestResponse] = useState<string | null>(null);
 
@@ -86,27 +97,52 @@ export function NexusConfigTab({
 	const [isBackingUp, setIsBackingUp] = useState(false);
 	const [lastBackupResult, setLastBackupResult] = useState<any>(null);
 
+	const saveAgentConfig = async (cleanUrl: string, cleanChatId: string) => {
+		const token = getSessionToken();
+		const res = await fetch(apiUrl('/api/data/system_config/main'), {
+			method: 'PUT',
+			headers: {
+				'Content-Type': 'application/json',
+				...(token ? { Authorization: `Bearer ${token}` } : {}),
+			},
+			body: JSON.stringify({
+				nexus_agent_webhook_url: cleanUrl,
+				nexus_agent_chat_id: cleanChatId
+			})
+		});
+		if (!res.ok) {
+			const data = await res.json().catch(() => null);
+			throw new Error(data?.error || `Lưu cấu hình thất bại (HTTP ${res.status})`);
+		}
+		if (cleanUrl) localStorage.setItem('nexus_agent_webhook_url', cleanUrl);
+		else localStorage.removeItem('nexus_agent_webhook_url');
+		if (cleanChatId) localStorage.setItem('nexus_agent_chat_id', cleanChatId);
+		else localStorage.removeItem('nexus_agent_chat_id');
+	};
+
 	const handleSaveAgentConfig = async () => {
 		setIsSavingAgent(true);
 		try {
-			const cleanUrl = nexusAgentUrl.trim();
-			const cleanChatId = agentChatId.trim();
-			localStorage.setItem('nexus_agent_webhook_url', cleanUrl);
-			localStorage.setItem('nexus_agent_chat_id', cleanChatId);
-
-			// Lưu cấu hình Super Admin Telegram vào database
-			await fetch(apiUrl('/api/data/system_config/main'), {
-				method: 'PUT',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({
-					nexus_agent_webhook_url: cleanUrl,
-					nexus_agent_chat_id: cleanChatId
-				})
-			});
-
+			await saveAgentConfig(nexusAgentUrl.trim(), agentChatId.trim());
 			showToast("Đã lưu cấu hình Super Admin AI Agent & Telegram thành công!", "success");
 		} catch (err: any) {
 			showToast("Lỗi khi lưu cấu hình: " + err.message, "error");
+		} finally {
+			setIsSavingAgent(false);
+		}
+	};
+
+	const handleDeleteAgentConfig = async () => {
+		setIsSavingAgent(true);
+		try {
+			await saveAgentConfig('', '');
+			setNexusAgentUrl('');
+			setAgentChatId('');
+			setAgentTestResponse(null);
+			setShowConfirmDeleteAgent(false);
+			showToast("Đã xoá cấu hình Telegram / n8n Super Admin.", "success");
+		} catch (err: any) {
+			showToast("Lỗi khi xoá cấu hình: " + err.message, "error");
 		} finally {
 			setIsSavingAgent(false);
 		}
@@ -148,8 +184,10 @@ export function NexusConfigTab({
 	const handleTriggerDriveBackup = async () => {
 		setIsBackingUp(true);
 		try {
-			const res = await fetch(apiUrl('/api/backup-gdrive?token=5e2b86a8fdc7e19d7d4c2b9f3a5e1d7d8e6c4b2a9f1d8c7a'), {
-				method: 'POST'
+			const token = getSessionToken();
+			const res = await fetch(apiUrl('/api/backup-gdrive'), {
+				method: 'POST',
+				headers: token ? { Authorization: `Bearer ${token}` } : {},
 			});
 			const data = await res.json();
 			if (data.success) {
@@ -349,7 +387,7 @@ export function NexusConfigTab({
 								className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-sm font-mono dark:text-white outline-none focus:border-purple-500" 
 								value={nexusAgentUrl} 
 								onChange={e => setNexusAgentUrl(e.target.value)}
-								placeholder="https://34-169-201-51.sslip.io/webhook/nexus-agent"
+								placeholder="https://.../webhook/nexus-agent"
 							/>
 							<p className="text-[11px] text-slate-400 mt-1.5">
 								URL Webhook từ workflow <strong>Dunvex Nexus - Super Admin AI Agent</strong> trên n8n.
@@ -403,7 +441,41 @@ export function NexusConfigTab({
 							{isTestingAgent ? <RefreshCw className="animate-spin" size={16} /> : <Play size={16} />}
 							Test Kết Nối (Gửi Lệnh Thử)
 						</button>
+
+						{(nexusAgentUrl.trim() || agentChatId.trim()) && !showConfirmDeleteAgent && (
+							<button
+								onClick={() => setShowConfirmDeleteAgent(true)}
+								disabled={isSavingAgent}
+								className="bg-rose-50 dark:bg-rose-900/20 hover:bg-rose-100 dark:hover:bg-rose-900/40 disabled:opacity-50 text-rose-600 dark:text-rose-400 px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all border border-rose-200 dark:border-rose-800 flex items-center justify-center gap-2"
+							>
+								<Trash2 size={16} />
+								Xoá cấu hình Telegram / n8n
+							</button>
+						)}
 					</div>
+
+					{showConfirmDeleteAgent && (
+						<div className="p-4 bg-rose-50 dark:bg-rose-900/20 rounded-xl border border-rose-200 dark:border-rose-800 space-y-3">
+							<p className="text-xs text-rose-700 dark:text-rose-300">Xoá hẳn Webhook URL n8n và Telegram Super Admin Chat ID trên hệ thống?</p>
+							<div className="flex flex-col sm:flex-row gap-3">
+								<button
+									onClick={handleDeleteAgentConfig}
+									disabled={isSavingAgent}
+									className="bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-2"
+								>
+									{isSavingAgent ? <Clock className="animate-spin" size={16} /> : <Trash2 size={16} />}
+									Xác nhận xoá cấu hình
+								</button>
+								<button
+									onClick={() => setShowConfirmDeleteAgent(false)}
+									disabled={isSavingAgent}
+									className="bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-slate-700 dark:text-slate-200 px-6 py-3 rounded-xl font-black text-xs uppercase tracking-widest transition-all border border-slate-200 dark:border-slate-700 flex items-center justify-center gap-2"
+								>
+									Huỷ
+								</button>
+							</div>
+						</div>
+					)}
 				</div>
 			</div>
 

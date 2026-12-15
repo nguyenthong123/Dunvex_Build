@@ -54,9 +54,13 @@ export async function sendTelegramMessage(botToken, chatId, text, options = {}) 
 /**
  * Tìm Telegram credentials của đúng owner, không quét toàn bảng:
  * api_keys theo index ownerId + bản ghi id === ownerId (bản ghi trùng do
- * frontend cũ tạo), ưu tiên có token & enabled === true, rồi có token &
- * enabled !== false (enabled undefined vẫn gửi), cuối cùng fallback
- * settings/{ownerId}. Chỉ enabled === false mới bị chặn ở caller.
+ * frontend cũ tạo). Công tắc tổng telegramEnabled độc lập với API Key:
+ * telegramEnabled === true vẫn gửi dù enabled (API Key) === false;
+ * telegramEnabled === false chặn triệt để và KHÔNG fallback sang
+ * settings/{ownerId} (token cũ ở settings không được hồi sinh).
+ * Bản ghi cũ chưa có telegramEnabled (undefined) giữ hành vi cũ: ưu tiên
+ * token & enabled === true, rồi token & enabled !== false, cuối cùng
+ * fallback settings/{ownerId} (trừ khi settings.telegramEnabled === false).
  * Khi không có credentials dùng được, trả bản ghi gần nhất (nếu có) để
  * caller phân biệt được "bị tắt" với "thiếu token" thay vì trả null.
  */
@@ -77,13 +81,23 @@ export function resolveTelegramCredentials(ownerId) {
     candidates.push(candidate);
   }
 
+  // Telegram bật tường minh thắng cả khi API Key đang tắt.
+  const explicitlyOn = candidates.find(
+    k => k.telegramBotToken && k.telegramEnabled === true,
+  );
+  if (explicitlyOn) return explicitlyOn;
+
+  // Đã tắt/ngắt tường minh: trả bản ghi bị tắt, không fallback settings.
+  const explicitlyOff = candidates.find(k => k.telegramEnabled === false);
+  if (explicitlyOff) return explicitlyOff;
+
   const keyDoc =
     candidates.find(k => k.telegramBotToken && k.enabled === true) ||
     candidates.find(k => k.telegramBotToken && k.enabled !== false);
   if (keyDoc) return keyDoc;
 
   const settings = db.get('settings', ownerId);
-  if (settings?.telegramBotToken) return settings;
+  if (settings?.telegramBotToken && settings.telegramEnabled !== false) return settings;
 
   return (
     candidates.find(k => k.telegramBotToken && k.enabled === false) ||
@@ -105,8 +119,20 @@ export async function dispatchNotification(ownerId, eventType, message, data = {
       return;
     }
 
-    if (keyDoc.enabled === false) return;
-    if (eventType === 'order' && keyDoc.notifyNewOrder === false) return;
+    // Công tắc tổng Telegram: tắt là chặn mọi event, kể cả trash/approval/generic.
+    if (keyDoc.telegramEnabled === false) return;
+    // API Key tắt chỉ chặn bản ghi cũ chưa bật Telegram tường minh.
+    if (keyDoc.enabled === false && keyDoc.telegramEnabled !== true) return;
+    const eventFlags = {
+      order: 'notifyNewOrder',
+      attendance: 'notifyAttendance',
+      site_checkin: 'notifySiteCheckin',
+      debt_payment: 'notifyDebtPayment',
+      leave_request: 'notifyLeaveRequest',
+      eod_report: 'notifyEodReport',
+    };
+    const eventFlag = eventFlags[eventType];
+    if (eventFlag && keyDoc[eventFlag] === false) return;
 
     const botToken = keyDoc.telegramBotToken;
     const chatId = keyDoc.telegramGroupChatId || keyDoc.telegramChatId;

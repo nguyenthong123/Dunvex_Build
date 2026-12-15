@@ -3,8 +3,9 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { auth, db, doc, getDoc, onSnapshot, collection, addDoc, serverTimestamp } from '../services/firebase';
 import { refreshCollection } from '../services/fakeFirestore';
 import { logoutSQLiteSession, apiUrl } from '../services/apiClient';
+import { getSessionToken } from '../services/sqliteSession';
 import { useTheme } from '../context/ThemeContext';
-import { Moon, Sun, Globe, Bell, LogOut, User, HelpCircle, Key, Copy, Check, RefreshCw, Link, Send, Save, Download, Lock, RefreshCcw, ShoppingBag, Calendar, Clock, MapPin, DollarSign, FileText, Zap } from 'lucide-react';
+import { Moon, Sun, Globe, Bell, LogOut, User, HelpCircle, Key, Copy, Check, RefreshCw, Link, Send, Save, Download, Lock, RefreshCcw, ShoppingBag, Calendar, Clock, MapPin, DollarSign, FileText, Zap, Trash2 } from 'lucide-react';
 import { useToast } from '../components/shared/Toast';
 import { useOwner } from '../hooks/useOwner';
 import { biometricAuth } from '../services/biometricAuthService';
@@ -27,8 +28,12 @@ const AppSettings = () => {
 	const [urlCopiedAI, setUrlCopiedAI] = React.useState(false);
 	const [telegramBotToken, setTelegramBotToken] = React.useState('');
 	const [telegramChatId, setTelegramChatId] = React.useState('');
+	// Công tắc tổng Telegram, độc lập hoàn toàn với API Key/apiEnabled.
+	const [telegramEnabled, setTelegramEnabled] = React.useState(false);
 	const [savingTelegram, setSavingTelegram] = React.useState(false);
 	const [testingTelegram, setTestingTelegram] = React.useState(false);
+	const [disconnectingTelegram, setDisconnectingTelegram] = React.useState(false);
+	const [showConfirmDisconnectTelegram, setShowConfirmDisconnectTelegram] = React.useState(false);
 	const [generating, setGenerating] = React.useState(false);
 	const [apiEnabled, setApiEnabled] = React.useState(false);
 	const [webhookSecret, setWebhookSecret] = React.useState('');
@@ -75,15 +80,39 @@ const AppSettings = () => {
 		});
 
 		const load = async () => {
+			let loadedApiKey = '';
 			try {
 				const snap = await getDoc(doc(db, 'api_keys', owner.ownerId));
 				if (snap.exists()) {
 					const data = snap.data();
-					setApiKey(data.key || '');
+					loadedApiKey = data.key || '';
+					setApiKey(loadedApiKey);
 					setApiEnabled(data.enabled === true);
 					setTelegramBotToken(data.telegramBotToken || '');
 					setTelegramChatId(data.telegramGroupChatId || data.telegramChatId || '');
+					setTelegramEnabled(data.telegramEnabled ?? Boolean(data.telegramBotToken));
 					setWebhookSecret(data.webhookSecret || '');
+					setNotifyNewOrder(data.notifyNewOrder ?? true);
+					setNotifyEodReport(data.notifyEodReport ?? true);
+					setNotifyAttendance(data.notifyAttendance ?? true);
+					setNotifySiteCheckin(data.notifySiteCheckin ?? true);
+					setNotifyDebtPayment(data.notifyDebtPayment ?? true);
+					setNotifyLeaveRequest(data.notifyLeaveRequest ?? true);
+				}
+			} catch (e) { console.error(e); }
+			// Trạng thái Telegram thực tế từ server (đúng cả khi credentials
+			// nằm ở bản ghi api_keys khác id !== ownerId); lỗi thì giữ fallback trên.
+			try {
+				const token = getSessionToken();
+				const headers: Record<string, string> = {};
+				if (token) headers.Authorization = `Bearer ${token}`;
+				if (loadedApiKey) headers['x-api-key'] = loadedApiKey;
+				const res = await fetch(apiUrl(`/api/setup-telegram?ownerId=${encodeURIComponent(owner.ownerId)}`), { headers });
+				const data = await res.json().catch(() => null);
+				if (res.ok && data?.success) {
+					setTelegramBotToken(data.botToken || '');
+					setTelegramChatId(data.telegramChatId || '');
+					setTelegramEnabled(data.telegramEnabled === true);
 					setNotifyNewOrder(data.notifyNewOrder ?? true);
 					setNotifyEodReport(data.notifyEodReport ?? true);
 					setNotifyAttendance(data.notifyAttendance ?? true);
@@ -164,20 +193,26 @@ const AppSettings = () => {
 		}
 	};
 
+	const telegramAuthHeaders = (): Record<string, string> => {
+		const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+		const token = getSessionToken();
+		if (token) headers.Authorization = `Bearer ${token}`;
+		if (apiKey) headers['x-api-key'] = apiKey;
+		return headers;
+	};
+
+	// Lưu/tắt Telegram không còn phụ thuộc API Key hay apiEnabled.
 	const handleConnectTelegram = async () => {
-		if (!apiKey) {
-			showToast('Vui lòng tạo API Key trước', 'error');
-			return;
-		}
 		setSavingTelegram(true);
 		try {
 			const res = await fetch(apiUrl('/api/setup-telegram'), {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
-				body: JSON.stringify({ 
-					ownerId: owner.ownerId, 
+				headers: telegramAuthHeaders(),
+				body: JSON.stringify({
+					ownerId: owner.ownerId,
 					botToken: telegramBotToken.trim(),
 					telegramChatId: telegramChatId.trim(),
+					telegramEnabled,
 					notifyNewOrder,
 					notifyEodReport,
 					notifyAttendance,
@@ -186,15 +221,22 @@ const AppSettings = () => {
 					notifyLeaveRequest
 				})
 			});
-			const data = await res.json();
-			if (data.success) {
+			const data = await res.json().catch(() => null);
+			if (res.ok && data?.success) {
 				// TG-03: server /api/setup-telegram đã lưu vào đúng bản ghi api_keys;
 				// không setDoc thêm vào api_keys/{ownerId} (tạo bản ghi thứ 2 thiếu enabled).
 				// Chỉ làm mới RAM client, lỗi refresh không đổi kết quả thành công.
+				if (data.disconnected) {
+					setTelegramBotToken('');
+					setTelegramChatId('');
+					setTelegramEnabled(false);
+				} else if (typeof data.telegramEnabled === 'boolean') {
+					setTelegramEnabled(data.telegramEnabled);
+				}
 				refreshCollection('api_keys').catch(() => {});
 				showToast(data.message || 'Đã lưu cấu hình kết nối và các luồng thông báo thành công!', 'success');
 			} else {
-				showToast(data.error || 'Lỗi kết nối Telegram', 'error');
+				showToast(data?.error || 'Lỗi kết nối Telegram', 'error');
 			}
 		} catch (err: any) {
 			showToast(err.message, 'error');
@@ -204,11 +246,33 @@ const AppSettings = () => {
 	};
 
 
-	const handleTestTelegram = async () => {
-		if (!apiKey) {
-			showToast('Vui lòng tạo API Key trước', 'error');
-			return;
+	const handleDisconnectTelegram = async () => {
+		setDisconnectingTelegram(true);
+		try {
+			const res = await fetch(apiUrl('/api/setup-telegram'), {
+				method: 'POST',
+				headers: telegramAuthHeaders(),
+				body: JSON.stringify({ ownerId: owner.ownerId, disconnect: true }),
+			});
+			const data = await res.json().catch(() => null);
+			if (res.ok && data?.success) {
+				setTelegramBotToken('');
+				setTelegramChatId('');
+				setTelegramEnabled(false);
+				setShowConfirmDisconnectTelegram(false);
+				refreshCollection('api_keys').catch(() => {});
+				showToast('Đã ngắt kết nối và xoá cấu hình Telegram. Hệ thống sẽ không gửi thông báo vào Telegram nữa.', 'success');
+			} else {
+				showToast(data?.error || 'Lỗi ngắt kết nối Telegram', 'error');
+			}
+		} catch (err: any) {
+			showToast(err.message, 'error');
+		} finally {
+			setDisconnectingTelegram(false);
 		}
+	};
+
+	const handleTestTelegram = async () => {
 		if (!telegramBotToken || !telegramChatId) {
 			showToast('Vui lòng cấu hình cả Bot Token và Chat ID trước khi test', 'warning');
 			return;
@@ -217,17 +281,19 @@ const AppSettings = () => {
 		try {
 			const res = await fetch(apiUrl('/api/telegram-notify'), {
 				method: 'POST',
-				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ 
-					ownerId: owner.ownerId, 
+				headers: telegramAuthHeaders(),
+				body: JSON.stringify({
+					ownerId: owner.ownerId,
+					isTest: true,
+					eventType: 'test',
 					message: '🔔 <b>Dunvex Build - Kết nối thành công!</b>\nTelegram Bot của bạn đã kết nối hoạt động hoàn hảo với hệ thống. 🎉'
 				})
 			});
-			const data = await res.json();
-			if (data.success) {
+			const data = await res.json().catch(() => null);
+			if (res.ok && data?.success && !data.skipped) {
 				showToast('Gửi tin nhắn test thành công! Hãy kiểm tra Telegram.', 'success');
 			} else {
-				showToast(data.error || 'Lỗi gửi tin nhắn test', 'error');
+				showToast(data?.error || data?.reason || 'Lỗi gửi tin nhắn test', 'error');
 			}
 		} catch (err: any) {
 			showToast(err.message, 'error');
@@ -666,6 +732,24 @@ const AppSettings = () => {
 								<div className="flex items-center gap-2 mb-3">
 									<Globe size={16} className="text-blue-500" />
 									<span className="text-xs font-black text-slate-500 uppercase tracking-widest">Kết nối Trợ Lý AI (Telegram)</span>
+									<span className={`ml-auto text-[10px] font-bold px-2 py-0.5 rounded-full ${telegramEnabled && telegramBotToken && telegramChatId ? 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400' : (telegramBotToken || telegramChatId ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400' : 'bg-slate-200 dark:bg-slate-700 text-slate-500 dark:text-slate-300')}`}>
+										{telegramEnabled && telegramBotToken && telegramChatId ? 'Đang kết nối' : (telegramBotToken || telegramChatId ? 'Đang tạm tắt' : 'Chưa kết nối / Đã ngắt')}
+									</span>
+								</div>
+
+								<div className="flex items-center justify-between p-3 mb-4 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm">
+									<div className="pr-2">
+										<p className="text-xs font-bold text-slate-800 dark:text-slate-200">Bật thông báo Telegram</p>
+										<p className="text-[10px] text-slate-500 dark:text-slate-400">Công tắc tổng, độc lập với API Key. Tắt rồi bấm Lưu cấu hình để dừng mọi thông báo Telegram.</p>
+									</div>
+									<button
+										type="button"
+										aria-label="Bật thông báo Telegram"
+										onClick={() => setTelegramEnabled(!telegramEnabled)}
+										className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${telegramEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'}`}
+									>
+										<span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-lg ring-0 transition duration-200 ease-in-out ${telegramEnabled ? 'translate-x-5' : 'translate-x-0'}`} />
+									</button>
 								</div>
 								
 								<div className="mb-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 text-xs text-slate-600 dark:text-slate-300 shadow-sm">
@@ -865,7 +949,7 @@ const AppSettings = () => {
 									<div className="flex flex-col sm:flex-row gap-3 pt-2">
 										<button 
 											onClick={handleConnectTelegram} 
-											disabled={savingTelegram || !apiKey}
+											disabled={savingTelegram}
 											className="flex-1 py-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all active:scale-95 shadow-md flex items-center justify-center gap-2"
 										>
 											{savingTelegram ? <RefreshCw size={14} className="animate-spin" /> : <Save size={14} />}
@@ -873,13 +957,49 @@ const AppSettings = () => {
 										</button>
 										<button 
 											onClick={handleTestTelegram} 
-											disabled={testingTelegram || !telegramBotToken || !telegramChatId || !apiKey}
+											disabled={testingTelegram || !telegramBotToken || !telegramChatId}
 											className="flex-1 py-3 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/80 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl transition-all active:scale-95 border border-slate-200 dark:border-slate-700 shadow-sm flex items-center justify-center gap-2"
 										>
 											{testingTelegram ? <RefreshCw size={14} className="animate-spin" /> : <Send size={14} />}
 											Test kết nối
 										</button>
 									</div>
+
+									{(telegramBotToken || telegramChatId || telegramEnabled) && !showConfirmDisconnectTelegram && (
+										<button
+											type="button"
+											onClick={() => setShowConfirmDisconnectTelegram(true)}
+											disabled={disconnectingTelegram}
+											className="w-full py-3 bg-rose-50 dark:bg-rose-900/20 hover:bg-rose-100 dark:hover:bg-rose-900/40 disabled:opacity-50 text-rose-600 dark:text-rose-400 text-xs font-bold rounded-xl transition-all active:scale-95 border border-rose-200 dark:border-rose-800 shadow-sm flex items-center justify-center gap-2"
+										>
+											<Trash2 size={14} />
+											Xoá &amp; Ngắt kết nối Telegram
+										</button>
+									)}
+									{showConfirmDisconnectTelegram && (
+										<div className="p-3 bg-rose-50 dark:bg-rose-900/20 rounded-xl border border-rose-200 dark:border-rose-800 space-y-3">
+											<p className="text-xs text-rose-700 dark:text-rose-300">Xoá hẳn Bot Token và Chat ID Telegram? Hệ thống sẽ không gửi thông báo vào Telegram nữa. API Key không bị ảnh hưởng.</p>
+											<div className="flex flex-col sm:flex-row gap-3">
+												<button
+													type="button"
+													onClick={handleDisconnectTelegram}
+													disabled={disconnectingTelegram}
+													className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl transition-all active:scale-95 shadow-md flex items-center justify-center gap-2"
+												>
+													{disconnectingTelegram ? <RefreshCw size={14} className="animate-spin" /> : <Trash2 size={14} />}
+													Xác nhận xoá &amp; ngắt kết nối
+												</button>
+												<button
+													type="button"
+													onClick={() => setShowConfirmDisconnectTelegram(false)}
+													disabled={disconnectingTelegram}
+													className="flex-1 py-2.5 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl transition-all active:scale-95 border border-slate-200 dark:border-slate-700 shadow-sm"
+												>
+													Huỷ
+												</button>
+											</div>
+										</div>
+									)}
 								</div>
 							</div>
 						</div>

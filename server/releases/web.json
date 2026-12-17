@@ -1,8 +1,8 @@
 {
   "platform": "web",
   "version": "1.0.1",
-  "buildNumber": 154,
-  "releaseDate": "2026-10-27T03:34:21.593Z",
-  "releaseNotes": "Sửa WEB-06: giữ chiết khấu và ghi chú khi lưu đơn",
+  "buildNumber": 161,
+  "releaseDate": "2026-12-17T00:56:33.172Z",
+  "releaseNotes": "Sua loi crypto.randomUUID tren http - chong chay ban cu",
   "downloadUrl": "https://dunvex.com"
 }

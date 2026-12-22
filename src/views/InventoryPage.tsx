@@ -793,6 +793,18 @@ const InventoryPage = () => {
 		setCurrentPage(1);
 	};
 
+	const inventoryValue = useMemo(() => {
+		let total = 0; let missingCost = 0; let negative = 0;
+		filteredProducts.forEach((product: any) => {
+			const stock = Number(product.stock) || 0;
+			const cost = Number(product.priceImport) || 0;
+			total += stock * cost;
+			if (stock !== 0 && cost <= 0) missingCost++;
+			if (stock < 0) negative++;
+		});
+		return { total, missingCost, negative, count: filteredProducts.length };
+	}, [filteredProducts]);
+
 	const formatPrice = (price: number) => {
 		return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(price);
 	};
@@ -1079,7 +1091,20 @@ const InventoryPage = () => {
 							</div>
 						</div>
 
-						{/* FILTER & SORT TOOLBAR */}
+						<div className="mb-5 bg-white dark:bg-slate-900 rounded-2xl p-4 sm:p-5 shadow-sm border border-slate-200/80 dark:border-slate-800 flex flex-wrap items-end justify-between gap-3">
+						<div>
+							<p className="text-[10px] font-black text-slate-400 dark:text-slate-500 uppercase tracking-widest">Tổng tiền hàng tồn kho (theo bộ lọc hiện tại)</p>
+							<p className="text-2xl font-black text-[#1A237E] dark:text-indigo-400 mt-1">{formatPrice(inventoryValue.total)}</p>
+						</div>
+						<p className="text-xs font-semibold text-slate-500 dark:text-slate-400 max-w-md">
+							{inventoryValue.count} mặt hàng đang lọc, tính tồn thực tế x giá vốn (priceImport).
+							{inventoryValue.negative > 0 && ` Có ${inventoryValue.negative} mặt hàng tồn âm, đã trừ vào tổng.`}
+							{inventoryValue.missingCost > 0 && ` Có ${inventoryValue.missingCost} mặt hàng còn tồn nhưng chưa có giá vốn, đang tính 0.`}
+						</p>
+					</div>
+
+
+					{/* FILTER & SORT TOOLBAR */}
 						<div className="mb-5 space-y-3">
 							{/* Quick Status Filters (Chips) */}
 							<div className="flex items-center gap-2 overflow-x-auto pb-1 custom-scrollbar no-scrollbar">

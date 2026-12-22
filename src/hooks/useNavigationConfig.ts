@@ -38,6 +38,11 @@ export function useNavigationConfig() {
 		// Chủ sở hữu (Owner) hoặc Nhân viên có vai trò Admin luôn có toàn quyền (trừ nexus_control)
 		if ((!owner.isEmployee || owner.role === 'admin') && key !== 'nexus_control') return true;
 
+		// Báo cáo lợi nhuận: chỉ chủ sở hữu/admin, nhân viên thường không thấy menu
+		if (key === 'profit_report') {
+			return !owner.isEmployee || owner.role === 'admin';
+		}
+
 		if (key === 'nexus_control') {
 			return auth.currentUser?.email === SUPER_ADMIN_EMAIL;
 		}
@@ -207,6 +212,7 @@ export function useNavigationConfig() {
 			items: [
 				{ icon: 'point_of_sale', label: 'Lên đơn nhanh (POS)', mobileLabel: 'Lên đơn', path: '/quick-order', permissionKey: 'orders_create', shortcut: 'F2' },
 				{ icon: 'receipt_long', label: 'Danh sách đơn hàng', mobileLabel: 'Đơn hàng', path: '/orders', permissionKey: 'orders_view' },
+				{ icon: 'monitoring', label: 'Báo cáo lợi nhuận', mobileLabel: 'Lợi nhuận', path: '/profit-report', permissionKey: 'profit_report' },
 				{ icon: 'request_quote', label: 'Báo giá & Bảng giá', mobileLabel: 'Báo giá', path: '/price-list' },
 				{ icon: 'confirmation_number', label: 'Mã ưu đãi & Giảm giá', mobileLabel: 'Giảm giá', path: '/coupons' },
 			]

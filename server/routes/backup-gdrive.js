@@ -6,10 +6,10 @@ import * as db from '../db.js';
 const execAsync = promisify(exec);
 
 export default async function backupGdriveHandler(req, res) {
-  const cronSecret = process.env.CRON_SECRET || '5e2b86a8fdc7e19d7d4c2b9f3a5e1d7d8e6c4b2a9f1d8c7a';
+  const cronSecret = process.env.CRON_SECRET;
   const token = req.query.token || (req.headers.authorization ? req.headers.authorization.replace('Bearer ', '').trim() : '');
   
-  if (token !== cronSecret && token !== 'dunvex-nexus-2026') {
+  if (!cronSecret || token !== cronSecret) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
 

@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { ChevronDown, CheckCircle, Package, Trash2, Plus, QrCode } from 'lucide-react';
 import { smartSearchMatch, calculateSearchScore, normalizeText as searchNormalizeText } from '../../utils/searchUtils';
 import { CachedImage } from '../shared/CachedImage';
+import { shouldExcludeFromProfit } from '../../utils/profitUtils';
 
 interface OrderLineItemsProps {
     lineItems: any[];
@@ -22,6 +23,8 @@ interface OrderLineItemsProps {
     setShowScanner: (show: boolean) => void;
     normalizeText: (text: string) => string;
     isMatch: (str: string, query: string) => boolean;
+    showProfitPreview?: boolean;
+    getEffectiveCost?: (item: any) => number;
 }
 
 const OrderLineItems: React.FC<OrderLineItemsProps> = ({
@@ -32,7 +35,7 @@ const OrderLineItems: React.FC<OrderLineItemsProps> = ({
     lineSearchQuery, setLineSearchQuery,
     categories, products,
     getEffectiveStock, copyToClipboard, setShowScanner,
-    normalizeText, isMatch
+    normalizeText, isMatch, showProfitPreview, getEffectiveCost
 }) => {
     // Memoize kết quả tìm kiếm sản phẩm cho dòng đang mở dropdown, tránh tính toán lại liên tục
     const activeItem = activeRow !== null && activeRow < lineItems.length ? lineItems[activeRow] : null;
@@ -73,6 +76,25 @@ const OrderLineItems: React.FC<OrderLineItemsProps> = ({
 
         return matches.slice(0, 50);
     }, [products, lineSearchQuery, activeRow, activeField, activeCategory]);
+
+    const renderLineProfit = (item: any) => {
+        if (!showProfitPreview || !getEffectiveCost) return null;
+        const prod = products.find((pr: any) => pr.id === item.productId);
+        if (shouldExcludeFromProfit(prod?.name || item.name || '', prod?.excludeProfit || item.excludeProfit)) {
+            return <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500">Không tính lợi nhuận</span>;
+        }
+        const cost = getEffectiveCost(item);
+        if (!cost || cost <= 0) {
+            return <span className="text-[10px] font-bold text-amber-500">Chưa có giá vốn</span>;
+        }
+        const qty = parseFloat(String(item.qty || 0).replace(',', '.')) || 0;
+        const profit = (Number(item.price || 0) - cost) * qty;
+        return (
+            <span className={`text-[10px] font-black tabular-nums ${profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-500'}`}>
+                Lợi nhuận: {profit.toLocaleString('vi-VN')} đ
+            </span>
+        );
+    };
 
     return (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-100 dark:border-slate-800 shadow-sm transition-colors duration-300 relative z-10">
@@ -343,6 +365,9 @@ const OrderLineItems: React.FC<OrderLineItemsProps> = ({
                                             })()} đ
                                         </span>
                                     </div>
+                                    {showProfitPreview && (
+                                        <div className="hidden md:flex justify-end mt-0.5 px-1 select-none">{renderLineProfit(item)}</div>
+                                    )}
                                 </div>
                             </div>
 
@@ -362,12 +387,15 @@ const OrderLineItems: React.FC<OrderLineItemsProps> = ({
                                         )}
                                     </span>
                                 </div>
-                                <span className="text-base font-black text-[#f27121] tabular-nums">
-                                    {(() => {
-                                        const numericQty = parseFloat(String(item.qty || 0).replace(',', '.')) || 0;
-                                        return (Number(item.price) * numericQty).toLocaleString('vi-VN');
-                                    })()} đ
-                                </span>
+                                <div className="flex flex-col items-end gap-0.5">
+                                    <span className="text-base font-black text-[#f27121] tabular-nums">
+                                        {(() => {
+                                            const numericQty = parseFloat(String(item.qty || 0).replace(',', '.')) || 0;
+                                            return (Number(item.price) * numericQty).toLocaleString('vi-VN');
+                                        })()} đ
+                                    </span>
+                                    {renderLineProfit(item)}
+                                </div>
                             </div>
 
                             {/* REMOVE BUTTON */}

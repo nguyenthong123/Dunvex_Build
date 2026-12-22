@@ -228,18 +228,13 @@ export async function runSubscriptionExpiryScan() {
 router.all('/', async (req, res) => {
   try {
     const authHeader = req.headers.authorization || '';
-    const cronSecret = process.env.CRON_SECRET || 'dunvex-cron-secret';
+    const cronSecret = process.env.CRON_SECRET;
     const nexusToken = process.env.NEXUS_WEBHOOK_TOKEN || 'dunvex-nexus-2026';
     const queryToken = req.query.token || '';
 
-    if (
-      authHeader !== `Bearer ${cronSecret}` &&
-      authHeader !== `Bearer ${nexusToken}` &&
-      queryToken !== cronSecret &&
-      queryToken !== nexusToken &&
-      req.ip !== '127.0.0.1' &&
-      req.ip !== '::1'
-    ) {
+    const cronAuthorized = Boolean(cronSecret) && (authHeader === `Bearer ${cronSecret}` || queryToken === cronSecret);
+    const nexusAuthorized = Boolean(nexusToken) && (authHeader === `Bearer ${nexusToken}` || queryToken === nexusToken);
+    if (!cronAuthorized && !nexusAuthorized && req.ip !== '127.0.0.1' && req.ip !== '::1') {
       // Allow internal/localhost or authorized tokens
       return res.status(401).json({ error: 'Unauthorized' });
     }

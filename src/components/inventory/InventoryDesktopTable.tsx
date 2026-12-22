@@ -66,6 +66,7 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest">Sản phẩm</th>
 								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest whitespace-nowrap">SKU / Số Seri</th>
 								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest text-right whitespace-nowrap">Giá Bán</th>
+								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest text-right whitespace-nowrap">Giá Vốn</th>
 								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest text-center whitespace-nowrap">Tồn kho</th>
 								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest text-center whitespace-nowrap">Trạng thái</th>
 								<th className="py-4 px-6 text-[10px] font-black text-slate-500 dark:text-slate-400 uppercase tracking-widest text-right whitespace-nowrap">Hành động</th>
@@ -85,7 +86,7 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 									</tr>
 								))
 							) : paginatedProducts.length === 0 ? (
-								<tr><td colSpan={7} className="py-12 text-center text-slate-400 dark:text-slate-500 uppercase font-black text-xs tracking-widest">Không tìm thấy sản phẩm nào</td></tr>
+								<tr><td colSpan={8} className="py-12 text-center text-slate-400 dark:text-slate-500 uppercase font-black text-xs tracking-widest">Không tìm thấy sản phẩm nào</td></tr>
 							) : (
 								paginatedProducts.map((product) => (
 									<tr key={product.id} className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/50 transition-colors group cursor-pointer ${selectedIds.includes(product.id) ? 'bg-indigo-50/40 dark:bg-indigo-950/20' : ''}`} onClick={() => openDetail(product)}>
@@ -146,6 +147,7 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 												{formatPrice(product.priceSell)}
 											</div>
 										</td>
+										<td className="py-4 px-6 text-right whitespace-nowrap">{Number(product.priceImport) > 0 ? <span className="font-black text-sm text-slate-600 dark:text-slate-300">{formatPrice(product.priceImport)}</span> : <span className="text-xs font-bold text-amber-500">Chưa có</span>}</td>
 										<td className="py-4 px-6 text-center whitespace-nowrap">
 											<span
 												className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-black whitespace-nowrap ${
@@ -232,6 +234,7 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 										</span>
 									</div>
 								</th>
+								<th className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-right whitespace-nowrap">Giá Vốn</th>
 								<th className="py-4 px-6 text-[10px] font-black text-slate-600 dark:text-slate-500 uppercase tracking-widest text-right">Hành động</th>
 							</tr>
 						</thead>
@@ -252,7 +255,7 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 									</tr>
 								))
 							) : paginatedProducts.length === 0 ? (
-								<tr><td colSpan={7} className="py-8 text-center text-slate-400 dark:text-slate-500">Không tìm thấy sản phẩm nào</td></tr>
+								<tr><td colSpan={8} className="py-8 text-center text-slate-400 dark:text-slate-500">Không tìm thấy sản phẩm nào</td></tr>
 							) : (
 								paginatedProducts.map((product) => (
 									<React.Fragment key={product.groupKey || product.id}>
@@ -346,7 +349,8 @@ const InventoryDesktopTable: React.FC<InventoryDesktopTableProps> = ({
 													<span className="text-[9px] text-slate-400 uppercase font-black tracking-widest">{product.unit}</span>
 												</div>
 											</td>
-											<td className="py-4 px-6 text-right">
+											<td className="py-4 px-6 text-right whitespace-nowrap">{Number(product.priceImport) > 0 ? <span className="text-sm font-black text-slate-600 dark:text-slate-300">{formatPrice(product.priceImport)}</span> : <span className="text-xs font-bold text-amber-500">Chưa có</span>}</td>
+										<td className="py-4 px-6 text-right">
 												<InventoryActionButtons 
 													product={product}
 													handleDeleteProduct={(id) => handleDeleteProduct(id, true)}

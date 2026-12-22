@@ -154,6 +154,8 @@ const QuickOrder = () => {
 					setShowScanner={form.setShowScanner}
 					normalizeText={form.normalizeText}
 					isMatch={form.isMatch}
+					showProfitPreview={form.isAdmin && form.showProfitPreview}
+					getEffectiveCost={form.getEffectiveCost}
 				/>
 
 				{/* SECTION 3: ADJUSTMENTS & SUMMARY */}

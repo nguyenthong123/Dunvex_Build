@@ -11,9 +11,9 @@ const DB_PATH = path.join(DATA_DIR, 'dunvex.db');
 
 async function isAuthorized(req) {
   const token = req.query.token || req.headers['x-backup-token'] || '';
-  const CRON_SECRET = process.env.CRON_SECRET || '5e2b86a8fdc7e19d7d4c2b9f3a5e1d7d8e6c4b2a9f1d8c7a';
-  
-  if (token === CRON_SECRET) {
+  const CRON_SECRET = process.env.CRON_SECRET;
+
+  if (CRON_SECRET && token === CRON_SECRET) {
     return true;
   }
 

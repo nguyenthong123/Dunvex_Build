@@ -5,7 +5,11 @@ import * as db from '../db.js';
 const router = express.Router();
 
 const SUPER_ADMIN_EMAILS = ['dunvex.green@gmail.com'];
-const LICENSE_SECRET = process.env.CRON_SECRET || 'dunvex_master_license_key_sec_2026';
+function getLicenseSecret() {
+  const secret = process.env.CRON_SECRET;
+  if (!secret) throw new Error('CRON_SECRET is not configured');
+  return secret;
+}
 
 function parseDateSafe(val) {
   if (!val) return null;
@@ -21,7 +25,7 @@ function parseDateSafe(val) {
 
 export function signLicensePayload(payload) {
   const raw = `${payload.ownerId}:${payload.planId}:${payload.subscriptionStatus}:${payload.expiresAt}:${payload.features.lockOrders}:${payload.features.lockDebts}:${payload.features.lockSheets}:${payload.features.lockAi}`;
-  return crypto.createHmac('sha256', LICENSE_SECRET).update(raw).digest('hex');
+  return crypto.createHmac('sha256', getLicenseSecret()).update(raw).digest('hex');
 }
 
 export function generateLicenseCertificate(ownerId, userEmail = '') {

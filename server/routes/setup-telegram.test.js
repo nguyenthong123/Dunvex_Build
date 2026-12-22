@@ -224,6 +224,118 @@ test('A2-6 saving a new valid Telegram config works without an enabled API key',
   assert.equal(calls.filter(c => c.url.includes('/sendMessage')).length, 1);
 });
 
+const telegramErrorJson = (status, description, parameters) => async () => ({
+  ok: false,
+  status,
+  json: async () => ({ ok: false, error_code: status, description, parameters }),
+  text: async () => JSON.stringify({ ok: false, error_code: status, description, parameters }),
+});
+
+test('TG-CHAT-1 saving enabled config with chat not found is rejected and not stored', async (t) => {
+  const { ownerId, token } = makeOwner();
+  const calls = mockFetch(t, telegramErrorJson(400, 'Bad Request: chat not found'));
+
+  const res = await call(setupTelegram, {
+    token,
+    body: {
+      ownerId, botToken: '888:valid-token', telegramChatId: '-100888',
+      telegramEnabled: true, notifyNewOrder: true,
+    },
+  });
+
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.code, 'TELEGRAM_CHAT_NOT_FOUND');
+  assert.match(res.body.error, /Không tìm thấy nhóm\/chat Telegram/);
+  assert.match(res.body.error, /thêm bot lại vào nhóm/);
+  assert.doesNotMatch(res.body.error, /888:valid-token/);
+  // Kiểm tra chat trước, không setWebhook, không lưu cấu hình bật dở.
+  assert.equal(calls.filter(c => c.url.includes('/getChat')).length, 1);
+  assert.equal(calls.filter(c => c.url.includes('/setWebhook')).length, 0);
+  assert.equal(db.get('api_keys', ownerId), null);
+});
+
+test('TG-CHAT-2 migrated group reports the new chat id', async (t) => {
+  const { ownerId, token } = makeOwner();
+  mockFetch(t, telegramErrorJson(
+    400,
+    'Bad Request: group chat was upgraded to a supergroup chat',
+    { migrate_to_chat_id: -100999888777 },
+  ));
+
+  const res = await call(setupTelegram, {
+    token,
+    body: {
+      ownerId, botToken: '888:valid-token', telegramChatId: '-999888',
+      telegramEnabled: true,
+    },
+  });
+
+  assert.equal(res.statusCode, 400);
+  assert.equal(res.body.code, 'TELEGRAM_CHAT_MIGRATED');
+  assert.match(res.body.error, /-100999888777/);
+  assert.equal(db.get('api_keys', ownerId), null);
+});
+
+test('TG-CHAT-3 test message with chat not found errors in Vietnamese without retrying', async (t) => {
+  const { ownerId, token } = makeOwner();
+  db.create('api_keys', {
+    id: ownerId, ownerId, enabled: false,
+    telegramBotToken: '888:valid-token', telegramGroupChatId: '-100888',
+    telegramEnabled: true,
+  });
+  const calls = mockFetch(t, telegramErrorJson(400, 'Bad Request: chat not found'));
+  const originalError = console.error;
+  const originalWarn = console.warn;
+  console.error = () => {};
+  console.warn = () => {};
+  t.after(() => { console.error = originalError; console.warn = originalWarn; });
+
+  const res = await call(telegramNotify, {
+    token,
+    body: { ownerId, eventType: 'test', isTest: true, message: 'test' },
+  });
+
+  assert.equal(res.statusCode, 502);
+  assert.equal(res.body.success, false);
+  assert.equal(res.body.code, 'TELEGRAM_CHAT_NOT_FOUND');
+  assert.match(res.body.error, /Không tìm thấy nhóm\/chat Telegram/);
+  assert.doesNotMatch(res.body.error, /888:valid-token/);
+  assert.equal(calls.filter(c => c.url.includes('/sendMessage')).length, 1);
+});
+
+test('TG-CHAT-4 disconnect then reconnect with a reachable chat works again', async (t) => {
+  const { ownerId, token } = makeOwner();
+  db.create('api_keys', {
+    id: ownerId, ownerId, enabled: false,
+    telegramBotToken: '888:valid-token', telegramGroupChatId: '-100888',
+    telegramEnabled: true,
+  });
+  const calls = mockFetch(t, okJson);
+
+  const disconnected = await call(setupTelegram, {
+    token, body: { ownerId, disconnect: true },
+  });
+  assert.equal(disconnected.statusCode, 200);
+  assertCleared(db.get('api_keys', ownerId));
+
+  calls.length = 0;
+  const reconnected = await call(setupTelegram, {
+    token,
+    body: {
+      ownerId, botToken: '888:valid-token', telegramChatId: '-100888',
+      telegramEnabled: true, notifyNewOrder: true,
+    },
+  });
+  assert.equal(reconnected.statusCode, 200);
+  assert.equal(reconnected.body.verified, true);
+  assert.equal(calls.filter(c => c.url.includes('/getChat')).length, 1);
+  assert.equal(calls.filter(c => c.url.includes('/setWebhook')).length, 1);
+  const saved = db.get('api_keys', ownerId);
+  assert.equal(saved.telegramEnabled, true);
+  assert.equal(saved.telegramGroupChatId, '-100888');
+});
+
 test.after(() => {
   db.close();
   for (const suffix of ['', '-shm', '-wal']) {

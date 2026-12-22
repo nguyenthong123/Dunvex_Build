@@ -35,7 +35,7 @@ async function handler(req, res) {
     const keyDoc = resolveTelegramCredentials(ownerId);
     if (!keyDoc) {
       if (!isTest) return skipped('Chưa kết nối Telegram');
-      return res.status(403).json({ success: false, error: "Owner API keys not found" });
+      return res.status(403).json({ success: false, code: 'TELEGRAM_NOT_CONFIGURED', error: 'Chưa cấu hình Telegram. Hãy nhập Bot Token và Chat ID rồi bấm Lưu cấu hình.' });
     }
 
     if (keyDoc.telegramEnabled === false) {
@@ -49,15 +49,15 @@ async function handler(req, res) {
     // API Key tắt chỉ chặn bản ghi cũ chưa bật Telegram tường minh.
     if (keyDoc.enabled === false && keyDoc.telegramEnabled !== true) {
       if (!isTest) return skipped('Chưa kết nối Telegram');
-      return res.status(403).json({ success: false, error: "Invalid or disabled bot token" });
+      return res.status(403).json({ success: false, code: 'TELEGRAM_NOT_CONFIGURED', error: 'Chưa bật kết nối Telegram. Hãy bật công tắc Telegram rồi bấm Lưu cấu hình.' });
     }
     if (!botToken) {
       if (!isTest) return skipped('Chưa kết nối Telegram');
-      return res.status(403).json({ success: false, error: "Chưa cấu hình Telegram Bot Token" });
+      return res.status(403).json({ success: false, code: 'TELEGRAM_NOT_CONFIGURED', error: 'Chưa cấu hình Telegram Bot Token' });
     }
     if (!chatId) {
       if (!isTest) return skipped('Chưa kết nối Telegram');
-      return res.status(400).json({ success: false, error: "Chưa cấu hình Telegram Group Chat ID" });
+      return res.status(400).json({ success: false, code: 'TELEGRAM_NOT_CONFIGURED', error: 'Chưa cấu hình Telegram Chat ID' });
     }
 
     // ── KIỂM TRA CÔNG TẮC BẬT/TẮT TỪNG LOẠI THÔNG BÁO ──
@@ -104,7 +104,7 @@ async function handler(req, res) {
     } catch (teleErr) {
       const error = safeErrorMessage(teleErr, botToken);
       console.error("Failed to send Telegram message:", error);
-      return res.status(502).json({ success: false, error });
+      return res.status(502).json({ success: false, code: teleErr?.code || 'TELEGRAM_SEND_FAILED', error });
     }
 
     return res.status(200).json({ success: true, n8nDispatched });

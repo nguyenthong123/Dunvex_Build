@@ -1,54 +1,175 @@
 import * as db from './db.js';
 
+/**
+ * Lỗi Telegram đã phân loại: message là tiếng Việt kèm cách sửa để hiện
+ * thẳng cho người dùng; code để client/log phân biệt; permanent = lỗi
+ * cấu hình (chat không tồn tại, bot bị loại, token sai) thì không retry.
+ * Không bao giờ chứa bot token.
+ */
+export class TelegramApiError extends Error {
+  constructor(message, { code = 'TELEGRAM_API_ERROR', status = 0, description = '', migrateToChatId = '' } = {}) {
+    super(message);
+    this.name = 'TelegramApiError';
+    this.code = code;
+    this.status = status;
+    this.description = description;
+    this.migrateToChatId = migrateToChatId;
+    this.permanent = [400, 401, 403, 404].includes(status);
+  }
+}
+
+export function describeTelegramError(status, description = '', parameters = {}) {
+  const desc = String(description || '');
+  const lower = desc.toLowerCase();
+  const migrateToChatId = parameters?.migrate_to_chat_id
+    ? String(parameters.migrate_to_chat_id)
+    : '';
+  if (migrateToChatId || lower.includes('migrated') || lower.includes('upgraded to a supergroup')) {
+    return {
+      code: 'TELEGRAM_CHAT_MIGRATED',
+      migrateToChatId,
+      message: migrateToChatId
+        ? `Nhóm Telegram đã đổi Chat ID (nhóm được nâng cấp). Chat ID mới là ${migrateToChatId}. Hãy dán Chat ID mới vào ô Chat ID rồi bấm Lưu cấu hình.`
+        : 'Nhóm Telegram đã đổi Chat ID (nhóm được nâng cấp). Hãy lấy Chat ID mới của nhóm, dán lại vào ô Chat ID rồi bấm Lưu cấu hình.',
+    };
+  }
+  if (lower.includes('chat not found')) {
+    return {
+      code: 'TELEGRAM_CHAT_NOT_FOUND',
+      migrateToChatId,
+      message: 'Không tìm thấy nhóm/chat Telegram với Chat ID đã lưu. Bot có thể đã bị loại khỏi nhóm, nhóm đã đổi Chat ID, hoặc Chat ID bị sai. Hãy thêm bot lại vào nhóm, gửi một tin nhắn trong nhóm, lấy Chat ID mới rồi dán lại và bấm Lưu cấu hình.',
+    };
+  }
+  if (
+    lower.includes('bot was kicked')
+    || lower.includes('bot is not a member')
+    || lower.includes('not enough rights')
+    || lower.includes('bot was blocked')
+    || lower.includes("bot can't initiate conversation")
+    || lower.includes('bot cannot initiate conversation')
+  ) {
+    return {
+      code: 'TELEGRAM_BOT_NOT_IN_CHAT',
+      migrateToChatId,
+      message: 'Bot Telegram không còn trong nhóm/chat này hoặc chưa được phép gửi tin. Hãy thêm bot lại vào nhóm (với chat cá nhân: mở chat với bot và bấm Start), rồi bấm Test kết nối lại.',
+    };
+  }
+  if (status === 401 || lower.includes('unauthorized') || lower.includes('invalid token')) {
+    return {
+      code: 'TELEGRAM_TOKEN_INVALID',
+      migrateToChatId,
+      message: 'Bot Token không đúng hoặc đã bị thu hồi. Hãy lấy token mới từ @BotFather, dán lại rồi bấm Lưu cấu hình.',
+    };
+  }
+  if (status === 429 || lower.includes('too many requests')) {
+    return {
+      code: 'TELEGRAM_RATE_LIMITED',
+      migrateToChatId,
+      message: 'Telegram đang giới hạn tốc độ gửi. Hãy chờ một lúc rồi thử lại.',
+    };
+  }
+  return {
+    code: 'TELEGRAM_API_ERROR',
+    migrateToChatId,
+    message: desc
+      ? `Telegram trả lỗi ${status || ''}: ${desc}`.replace('  ', ' ')
+      : 'Telegram trả lỗi không rõ nguyên nhân. Hãy bấm Test kết nối lại; nếu vẫn lỗi, kiểm tra Bot Token và Chat ID.',
+  };
+}
+
+async function telegramApi(botToken, method, payload, timeoutMs = 10000) {
+  let response;
+  try {
+    response = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new TelegramApiError(
+        'Telegram không phản hồi (quá thời gian chờ). Kiểm tra mạng máy chủ rồi thử lại.',
+        { code: 'TELEGRAM_TIMEOUT' },
+      );
+    }
+    const detail = String(err?.message || err || '').replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot[redacted]');
+    throw new TelegramApiError(
+      `Không gọi được Telegram API${detail ? `: ${detail}` : ''}. Kiểm tra mạng máy chủ rồi thử lại.`,
+      { code: 'TELEGRAM_NETWORK_ERROR' },
+    );
+  }
+  if (response.ok) {
+    if (typeof response.json === 'function') {
+      return response.json().catch(() => ({ ok: true }));
+    }
+    return { ok: true };
+  }
+  let description = '';
+  let parameters = {};
+  try {
+    const raw = typeof response.text === 'function' ? await response.text() : '';
+    const parsed = raw ? JSON.parse(raw) : null;
+    description = parsed?.description || raw || '';
+    parameters = parsed?.parameters || {};
+  } catch {
+    description = '';
+  }
+  const described = describeTelegramError(response.status, description, parameters);
+  throw new TelegramApiError(described.message, {
+    code: described.code,
+    status: response.status,
+    description,
+    migrateToChatId: described.migrateToChatId,
+  });
+}
+
+/**
+ * Kiểm tra bot còn thấy được chat hay không (getChat) trước khi lưu bật
+ * kết nối. setWebhook chỉ kiểm token, không kiểm Chat ID/bot còn trong
+ * nhóm — thiếu bước này thì lưu "thành công" dù chat đã không tồn tại.
+ */
+export async function verifyTelegramChat(botToken, chatId, options = {}) {
+  const data = await telegramApi(
+    botToken,
+    'getChat',
+    { chat_id: chatId },
+    options.timeoutMs ?? 10000,
+  );
+  return data?.result || null;
+}
+
 export async function sendTelegramMessage(botToken, chatId, text, options = {}) {
-  const parseMode = options.parseMode || "HTML";
+  const parseMode = 'parseMode' in options ? options.parseMode : 'HTML';
   const retries = options.retries ?? 3;
-  const timeoutMs = options.timeoutMs ?? 10000; // 10s timeout
-  
+  const timeoutMs = options.timeoutMs ?? 10000;
+
   let lastError;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-      
-      const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: text,
-          parse_mode: parseMode
-        }),
-        signal: controller.signal
-      });
-      
-      clearTimeout(timeoutId);
-      
-      if (response.ok) {
-        return true;
-      }
-      
-      const errMsg = await response.text();
-      // If sending HTML failed due to parsing errors, try sending it as plain text (without HTML tags)
-      if (parseMode === "HTML" && errMsg.includes("can't parse entities")) {
-        console.warn(`[Telegram Bot] HTML parsing failed: ${errMsg}. Retrying in plain text mode...`);
-        const cleanText = text.replace(/<[^>]*>/g, ''); // strip all HTML tags
+      await telegramApi(botToken, 'sendMessage', {
+        chat_id: chatId,
+        text,
+        parse_mode: parseMode,
+      }, timeoutMs);
+      return true;
+    } catch (err) {
+      // HTML hỏng thì gửi lại dạng text thường, không tính là lỗi kết nối.
+      if (parseMode === 'HTML' && String(err?.description || '').includes("can't parse entities")) {
+        console.warn('[Telegram Bot] HTML parsing failed. Retrying in plain text mode...');
+        const cleanText = text.replace(/<[^>]*>/g, '');
         return sendTelegramMessage(botToken, chatId, cleanText, { ...options, parseMode: undefined });
       }
-      throw new Error(`Telegram API status ${response.status}: ${errMsg}`);
-      
-    } catch (err) {
       lastError = err;
-      const isAbort = err.name === 'AbortError';
-      console.warn(`[Telegram Bot] Send message attempt ${attempt}/${retries} failed: ${err.message}. ${isAbort ? 'Timeout expired.' : ''}`);
-      if (attempt < retries) {
-        // Wait before next attempt
-        await new Promise(resolve => setTimeout(resolve, attempt * 500));
-      }
+      console.warn(`[Telegram Bot] Send message attempt ${attempt}/${retries} failed: ${err.message}`);
+      // Lỗi cấu hình vĩnh viễn (chat not found, bot bị loại, token sai):
+      // gửi lại bao nhiêu lần cũng vậy, dừng ngay để báo đúng nguyên nhân.
+      if (err?.permanent || attempt >= retries) break;
+      await new Promise(resolve => setTimeout(resolve, attempt * 500));
     }
   }
-  
-  throw lastError || new Error("Failed to send Telegram message after retries");
+
+  throw lastError || new Error('Không gửi được tin nhắn Telegram sau khi thử lại.');
 }
 
 /**

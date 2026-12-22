@@ -72,7 +72,7 @@ cron.schedule(`30 17 * * *`, async () => {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-eod`, {
       method: 'GET',
       headers: {
-        'Authorization': `Bearer ${process.env.CRON_SECRET || ''}`
+        'Authorization': `Bearer ${process.env.CRON_SECRET}`
       }
     });
     const data = await res.json();
@@ -92,7 +92,7 @@ cron.schedule('0 * * * *', async () => {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-debt-sync`, {
       method: 'GET',
       headers: {
-        'Authorization': `Bearer ${process.env.CRON_SECRET || ''}`
+        'Authorization': `Bearer ${process.env.CRON_SECRET}`
       }
     });
     const data = await res.json();
@@ -132,7 +132,7 @@ cron.schedule('*/30 * * * *', async () => {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-subscription-expiry`, {
       method: 'GET',
       headers: {
-        'Authorization': `Bearer ${process.env.CRON_SECRET || 'dunvex-cron-secret'}`
+        'Authorization': `Bearer ${process.env.CRON_SECRET}`
       }
     });
     const data = await res.json();
@@ -152,7 +152,7 @@ setTimeout(async () => {
     const res = await fetch(`http://127.0.0.1:${PORT}/api/cron-subscription-expiry`, {
       method: 'GET',
       headers: {
-        'Authorization': `Bearer ${process.env.CRON_SECRET || 'dunvex-cron-secret'}`
+        'Authorization': `Bearer ${process.env.CRON_SECRET}`
       }
     });
     const data = await res.json();

@@ -31,6 +31,7 @@ const PurchaseOrders = lazy(routeModules.purchaseOrders);
 const ProductList = lazy(routeModules.products);
 const InventoryPage = lazy(routeModules.inventory);
 const OrderList = lazy(routeModules.orders);
+const ProfitReport = lazy(routeModules.profitReport);
 const Checkin = lazy(routeModules.checkin);
 const Attendance = lazy(routeModules.attendance);
 const LeaveManagement = lazy(routeModules.leaves);
@@ -424,6 +425,7 @@ function App() {
 					<Route path="products" element={<ProductList />} />
 					<Route path="inventory" element={<InventoryPage />} />
 					<Route path="orders" element={<OrderList />} />
+					<Route path="profit-report" element={<ProfitReport />} />
 					<Route path="checkin" element={<Checkin />} />
 					<Route path="attendance" element={<Attendance />} />
 					<Route path="leaves" element={<LeaveManagement />} />
@@ -462,6 +464,7 @@ function App() {
               <Route path="/products" element={currentUser ? <MainLayout><ProductList /></MainLayout> : <Navigate to="/login" />} />
               <Route path="/inventory" element={currentUser ? <MainLayout><InventoryPage /></MainLayout> : <Navigate to="/login" />} />
               <Route path="/orders" element={currentUser ? <MainLayout><OrderList /></MainLayout> : <Navigate to="/login" />} />
+              <Route path="/profit-report" element={currentUser ? <MainLayout><ProfitReport /></MainLayout> : <Navigate to="/login" />} />
               <Route path="/checkin" element={currentUser ? <MainLayout><Checkin /></MainLayout> : <Navigate to="/login" />} />
               <Route path="/attendance" element={currentUser ? <MainLayout><Attendance /></MainLayout> : <Navigate to="/login" />} />
               <Route path="/leaves" element={currentUser ? <MainLayout><LeaveManagement /></MainLayout> : <Navigate to="/login" />} />

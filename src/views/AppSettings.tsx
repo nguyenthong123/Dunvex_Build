@@ -32,6 +32,10 @@ const AppSettings = () => {
 	const [telegramEnabled, setTelegramEnabled] = React.useState(false);
 	const [savingTelegram, setSavingTelegram] = React.useState(false);
 	const [testingTelegram, setTestingTelegram] = React.useState(false);
+	// Trạng thái kết nối thật: chỉ 'ok' khi lưu bật (server đã kiểm tra nhóm)
+	// hoặc Test kết nối thành công. Có token + Chat ID chưa phải đang kết nối.
+	const [telegramStatus, setTelegramStatus] = React.useState<'unknown' | 'ok' | 'error'>('unknown');
+	const [telegramError, setTelegramError] = React.useState('');
 	const [disconnectingTelegram, setDisconnectingTelegram] = React.useState(false);
 	const [showConfirmDisconnectTelegram, setShowConfirmDisconnectTelegram] = React.useState(false);
 	const [generating, setGenerating] = React.useState(false);
@@ -230,15 +234,23 @@ const AppSettings = () => {
 					setTelegramBotToken('');
 					setTelegramChatId('');
 					setTelegramEnabled(false);
+					setTelegramStatus('unknown');
+					setTelegramError('');
 				} else if (typeof data.telegramEnabled === 'boolean') {
 					setTelegramEnabled(data.telegramEnabled);
+					setTelegramStatus(data.telegramEnabled && data.verified ? 'ok' : 'unknown');
+					setTelegramError('');
 				}
 				refreshCollection('api_keys').catch(() => {});
 				showToast(data.message || 'Đã lưu cấu hình kết nối và các luồng thông báo thành công!', 'success');
 			} else {
+				setTelegramStatus('error');
+				setTelegramError(data?.error || 'Lỗi kết nối Telegram');
 				showToast(data?.error || 'Lỗi kết nối Telegram', 'error');
 			}
 		} catch (err: any) {
+			setTelegramStatus('error');
+			setTelegramError(err.message);
 			showToast(err.message, 'error');
 		} finally {
 			setSavingTelegram(false);
@@ -259,6 +271,8 @@ const AppSettings = () => {
 				setTelegramBotToken('');
 				setTelegramChatId('');
 				setTelegramEnabled(false);
+				setTelegramStatus('unknown');
+				setTelegramError('');
 				setShowConfirmDisconnectTelegram(false);
 				refreshCollection('api_keys').catch(() => {});
 				showToast('Đã ngắt kết nối và xoá cấu hình Telegram. Hệ thống sẽ không gửi thông báo vào Telegram nữa.', 'success');
@@ -291,11 +305,17 @@ const AppSettings = () => {
 			});
 			const data = await res.json().catch(() => null);
 			if (res.ok && data?.success && !data.skipped) {
+				setTelegramStatus('ok');
+				setTelegramError('');
 				showToast('Gửi tin nhắn test thành công! Hãy kiểm tra Telegram.', 'success');
 			} else {
+				setTelegramStatus('error');
+				setTelegramError(data?.error || data?.reason || 'Lỗi gửi tin nhắn test');
 				showToast(data?.error || data?.reason || 'Lỗi gửi tin nhắn test', 'error');
 			}
 		} catch (err: any) {
+			setTelegramStatus('error');
+			setTelegramError(err.message);
 			showToast(err.message, 'error');
 		} finally {
 			setTestingTelegram(false);
@@ -732,8 +752,8 @@ const AppSettings = () => {
 								<div className="flex items-center gap-2 mb-3">
 									<Globe size={16} className="text-blue-500" />
 									<span className="text-xs font-black text-slate-500 uppercase tracking-widest">Kết nối Trợ Lý AI (Telegram)</span>
-									<span className={`ml-auto text-[10px] font-bold px-2 py-0.5 rounded-full ${telegramEnabled && telegramBotToken && telegramChatId ? 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400' : (telegramBotToken || telegramChatId ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400' : 'bg-slate-200 dark:bg-slate-700 text-slate-500 dark:text-slate-300')}`}>
-										{telegramEnabled && telegramBotToken && telegramChatId ? 'Đang kết nối' : (telegramBotToken || telegramChatId ? 'Đang tạm tắt' : 'Chưa kết nối / Đã ngắt')}
+									<span className={`ml-auto text-[10px] font-bold px-2 py-0.5 rounded-full ${telegramStatus === 'error' ? 'bg-rose-100 dark:bg-rose-900/30 text-rose-600 dark:text-rose-400' : telegramStatus === 'ok' && telegramEnabled && telegramBotToken && telegramChatId ? 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400' : (telegramBotToken || telegramChatId ? 'bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400' : 'bg-slate-200 dark:bg-slate-700 text-slate-500 dark:text-slate-300')}`}>
+										{telegramStatus === 'error' ? 'Kết nối lỗi' : telegramStatus === 'ok' && telegramEnabled && telegramBotToken && telegramChatId ? 'Đang kết nối' : telegramEnabled && telegramBotToken && telegramChatId ? 'Đã lưu, chưa kiểm tra' : (telegramBotToken || telegramChatId ? 'Đang tạm tắt' : 'Chưa kết nối / Đã ngắt')}
 									</span>
 								</div>
 
@@ -761,18 +781,20 @@ const AppSettings = () => {
 										<li>Mở Telegram, tìm và bắt đầu chat với <a href="https://t.me/BotFather" target="_blank" rel="noreferrer" className="text-blue-500 hover:text-blue-600 hover:underline font-semibold transition-colors">@BotFather</a>.</li>
 										<li>Gõ lệnh <code className="bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded text-pink-500 font-mono">/newbot</code> và làm theo hướng dẫn để đặt tên.</li>
 										<li>Copy <strong>HTTP API Token</strong> được cấp dán vào ô Bot Token, tạo một group chat, add con bot vào group đó và copy <strong>Chat ID</strong> của group dán vào ô bên dưới.</li>
+										<li>Nếu báo không tìm thấy nhóm: bot đã bị loại khỏi nhóm hoặc nhóm đã đổi Chat ID. Hãy thêm bot lại vào nhóm, gửi một tin nhắn trong nhóm, lấy Chat ID mới rồi dán lại và bấm Lưu cấu hình.</li>
 									</ol>
 								</div>
 
 								<div className="space-y-4">
 									<div>
 										<label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider mb-1.5">Bot Token</label>
-										<input 
-											type="text" 
+										<input
+											type="password"
+											autoComplete="off"
 											placeholder="VD: 123456789:ABCdefGHIjklMNO..." 
 											className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 rounded-xl text-xs font-mono text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 outline-none focus:border-blue-500 transition-all shadow-sm"
 											value={telegramBotToken}
-											onChange={(e) => setTelegramBotToken(e.target.value)}
+											onChange={(e) => { setTelegramBotToken(e.target.value); setTelegramStatus('unknown'); setTelegramError(''); }}
 										/>
 									</div>
 
@@ -783,9 +805,16 @@ const AppSettings = () => {
 											placeholder="VD: -100234567890 hoặc 987654321" 
 											className="w-full px-3.5 py-2.5 bg-white dark:bg-slate-900 rounded-xl text-xs font-mono text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 outline-none focus:border-blue-500 transition-all shadow-sm"
 											value={telegramChatId}
-											onChange={(e) => setTelegramChatId(e.target.value)}
+											onChange={(e) => { setTelegramChatId(e.target.value); setTelegramStatus('unknown'); setTelegramError(''); }}
 										/>
 									</div>
+
+									{telegramStatus === 'error' && telegramError && (
+										<div className="p-3 bg-rose-50 dark:bg-rose-900/20 rounded-xl border border-rose-200 dark:border-rose-800">
+											<p className="text-xs font-bold text-rose-700 dark:text-rose-300">Kết nối Telegram đang lỗi</p>
+											<p className="text-xs text-rose-700 dark:text-rose-300 mt-1">{telegramError}</p>
+										</div>
+									)}
 
 									{/* ─── Cấu hình Các Luồng Báo Cáo & n8n Automation ─── */}
 									<div className="pt-3 border-t border-slate-200 dark:border-slate-700/80">

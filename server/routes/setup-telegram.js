@@ -1,5 +1,6 @@
 import * as db from '../db.js';
 import { resolveSession } from '../auth-session.js';
+import { verifyTelegramChat, describeTelegramError } from '../telegram-helper.js';
 
 const SUPER_ADMIN_EMAIL = 'dunvex.green@gmail.com';
 const NOTIFY_FIELDS = [
@@ -144,7 +145,12 @@ function currentConfig(ownerId) {
     success: true,
     ownerId,
     telegramEnabled,
+    // Chỉ là "đã lưu token + Chat ID", chưa kiểm tra bot còn trong nhóm.
+    // Client không được ghi "Đang kết nối" chỉ từ trường này; kết nối thật
+    // chỉ xác nhận khi lưu bật (getChat) hoặc Test kết nối thành công.
+    configured: Boolean(withToken?.telegramBotToken && (withToken.telegramGroupChatId || withToken.telegramChatId)),
     connected: Boolean(withToken?.telegramBotToken && (withToken.telegramGroupChatId || withToken.telegramChatId)),
+    verified: false,
     botToken: withToken?.telegramBotToken || '',
     telegramChatId: withToken?.telegramGroupChatId || withToken?.telegramChatId || '',
     telegramGroupChatId: withToken?.telegramGroupChatId || '',
@@ -221,6 +227,28 @@ async function handler(req, res) {
     if (!cleanChatId) {
       return res.status(400).json({ success: false, error: 'Vui lòng nhập Chat ID nhóm hoặc cá nhân để nhận thông báo Telegram' });
     }
+    if (!/^-?\d+$/.test(cleanChatId)) {
+      return res.status(400).json({
+        success: false,
+        code: 'TELEGRAM_CHAT_ID_INVALID',
+        error: 'Chat ID không đúng định dạng. Chat ID nhóm là số âm (thường bắt đầu bằng -100), Chat ID cá nhân là số dương. Hãy kiểm tra và dán lại Chat ID.',
+      });
+    }
+
+    // Kiểm tra bot còn thấy được nhóm/chat trước khi lưu bật kết nối.
+    // setWebhook chỉ kiểm token: thiếu bước này thì ngắt rồi kết nối lại
+    // vẫn báo thành công dù bot đã bị loại khỏi nhóm/nhóm đã đổi Chat ID,
+    // tới lúc Test/gửi tin mới lộ lỗi "chat not found". Kiểm thất bại thì
+    // không ghi đè cấu hình đang lưu.
+    try {
+      await verifyTelegramChat(cleanBotToken, cleanChatId);
+    } catch (err) {
+      return res.status(400).json({
+        success: false,
+        code: err?.code || 'TELEGRAM_VERIFY_FAILED',
+        error: safeErrorMessage(err, cleanBotToken),
+      });
+    }
 
     const storedTokens = [...keys, settings].map(doc => String(doc?.telegramBotToken || '').trim());
     const wasOff = keys.some(k => k.telegramEnabled === false) || settings?.telegramEnabled === false;
@@ -237,10 +265,11 @@ async function handler(req, res) {
         );
         tgData = await tgRes.json();
       } catch (err) {
-        return res.status(400).json({ success: false, error: 'Lỗi từ Telegram: ' + safeErrorMessage(err, cleanBotToken) });
+        return res.status(400).json({ success: false, error: safeErrorMessage(err, cleanBotToken) });
       }
       if (!tgData?.ok) {
-        return res.status(400).json({ success: false, error: 'Lỗi từ Telegram: ' + safeErrorMessage(tgData?.description || 'setWebhook failed', cleanBotToken) });
+        const described = describeTelegramError(tgData?.error_code || 400, tgData?.description || '', tgData?.parameters || {});
+        return res.status(400).json({ success: false, code: described.code, error: safeErrorMessage(described.message, cleanBotToken) });
       }
     }
 
@@ -273,8 +302,8 @@ async function handler(req, res) {
     }
 
     return res.status(200).json({
-      success: true, telegramEnabled: true,
-      message: 'Đã lưu cấu hình kết nối và các luồng thông báo thành công!',
+      success: true, telegramEnabled: true, connected: true, verified: true,
+      message: 'Đã kiểm tra nhóm Telegram và lưu cấu hình kết nối thành công!',
     });
   } catch (error) {
     console.error('Setup telegram error:', safeErrorMessage(error));

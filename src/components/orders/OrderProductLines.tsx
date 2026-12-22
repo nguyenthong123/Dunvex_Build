@@ -20,6 +20,8 @@ interface OrderProductLinesProps {
 	setShowScanner: (show: boolean) => void;
 	normalizeText: (text: string) => string;
 	isMatch: (str: string, query: string) => boolean;
+	showProfitPreview?: boolean;
+	getEffectiveCost?: (item: any) => number;
 }
 
 export const OrderProductLines: React.FC<OrderProductLinesProps> = (props) => {

@@ -76,6 +76,7 @@ const InventoryMobileGrid: React.FC<InventoryMobileGridProps> = ({
 								</div>
 								<div className="text-right shrink-0">
 									<div className="text-xs font-black text-[#1A237E] dark:text-indigo-400">{formatPrice(product.priceSell)}</div>
+								<div className="text-[10px] font-bold text-slate-500 dark:text-slate-400 mt-0.5">Giá vốn: {Number(product.priceImport) > 0 ? formatPrice(product.priceImport) : <span className="text-amber-500">Chưa có</span>}</div>
 									<div className="mt-1">
 										<span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black ${
 											(Number(product.stock) || 0) <= 0
@@ -137,6 +138,7 @@ const InventoryMobileGrid: React.FC<InventoryMobileGridProps> = ({
 									<div className={`px-3 py-1.5 rounded-xl text-center min-w-[70px] ${product.stock <= 5 ? 'bg-rose-50 dark:bg-rose-900/20 text-rose-600' : 'bg-indigo-50 dark:bg-indigo-900/20 text-[#1A237E] dark:text-indigo-400'}`}>
 										<div className="text-sm font-black leading-none">{product.stock}</div>
 										<div className="text-[8px] font-black uppercase mt-0.5">{product.unit}</div>
+									<div className="text-[9px] font-bold mt-1">Giá vốn: {Number(product.priceImport) > 0 ? formatPrice(product.priceImport) : "Chưa có"}</div>
 									</div>
 								</div>
 

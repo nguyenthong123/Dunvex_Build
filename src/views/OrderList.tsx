@@ -38,15 +38,14 @@ const OrderList = () => {
 		enabled: !owner.loading && !!owner.ownerId,
 		maxResults: 9999,
 	});
-	const isAdmin = !owner.loading && (owner.role?.toLowerCase() === 'admin' || !owner.isEmployee);
 
 	// State filters & pagination
 	const [searchTerm, setSearchTerm] = useState(() => sessionStorage.getItem('orders_searchTerm') || '');
 	const [statusFilter, setStatusFilter] = useState(() => sessionStorage.getItem('orders_statusFilter') || 'all');
 	const [timeRange, setTimeRange] = useState<string>(() => sessionStorage.getItem('orders_timeRange') || 'all');
 	const [sortBy, setSortBy] = useState<OrderSortOption>(() => (sessionStorage.getItem('orders_sortBy') as OrderSortOption) || 'newest');
-	const [fromDate, setFromDate] = useState('');
-	const [toDate, setToDate] = useState('');
+	const [fromDate, setFromDate] = useState(() => sessionStorage.getItem('orders_fromDate') || '');
+	const [toDate, setToDate] = useState(() => sessionStorage.getItem('orders_toDate') || '');
 	const [showFilterOptions, setShowFilterOptions] = useState(false);
 	const [currentPage, setCurrentPage] = useState(() => Number(sessionStorage.getItem('orders_currentPage')) || 1);
 
@@ -61,9 +60,11 @@ const OrderList = () => {
 		sessionStorage.setItem('orders_searchTerm', searchTerm);
 		sessionStorage.setItem('orders_statusFilter', statusFilter);
 		sessionStorage.setItem('orders_timeRange', timeRange);
+		sessionStorage.setItem('orders_fromDate', fromDate);
+		sessionStorage.setItem('orders_toDate', toDate);
 		sessionStorage.setItem('orders_sortBy', sortBy);
 		sessionStorage.setItem('orders_currentPage', currentPage.toString());
-	}, [searchTerm, statusFilter, timeRange, sortBy, currentPage]);
+	}, [searchTerm, statusFilter, timeRange, fromDate, toDate, sortBy, currentPage]);
 
 	const itemsPerPage = 10;
 	const searchRef = useRef<HTMLInputElement>(null);
@@ -379,29 +380,40 @@ const OrderList = () => {
 		}
 	};
 
-	// 📊 Status tab counts
+
+	// Stats theo kỳ lọc (ngày + tìm kiếm), không theo tab trạng thái:
+	// bấm tab Đơn nháp thì danh sách khớp đúng số/tiền thẻ nháp.
+	const statsOrders = useMemo(() => filterOrders(
+		orders as any,
+		searchTerm,
+		fromDate,
+		toDate,
+		'all',
+		sortBy
+	), [orders, searchTerm, fromDate, toDate, sortBy]);
+	// 📊 Badge tab trạng thái đếm cùng phạm vi kỳ lọc + tìm kiếm với thẻ thống kê
+	// (statsOrders), để số tab Đơn nháp khớp thẻ Tổng đơn nháp cùng kỳ.
 	const countsByStatus = useMemo(() => {
-		const res: Record<string, number> = { all: orders.length, 'Mới': 0, 'Đơn chốt': 0, 'Đơn nháp': 0 };
-		orders.forEach(o => {
+		const res: Record<string, number> = { all: statsOrders.length, 'Mới': 0, 'Đơn chốt': 0, 'Đơn nháp': 0 };
+		statsOrders.forEach(o => {
 			const s = o.status || 'Mới';
 			if (res[s] !== undefined) res[s]++;
 		});
 		return res;
-	}, [orders]);
+	}, [statsOrders]);
 
 	const statusTabs = [
 		{ id: 'all', label: 'Tất cả', count: countsByStatus.all },
 		{ id: 'Mới', label: 'Mới', count: countsByStatus['Mới'], badgeColor: 'bg-blue-100 text-blue-700 dark:bg-blue-900/50 dark:text-blue-300' },
 		{ id: 'Đơn chốt', label: 'Đơn chốt', count: countsByStatus['Đơn chốt'], badgeColor: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/50 dark:text-emerald-300' },
+		{ id: 'Đơn nháp', label: 'Đơn nháp', count: countsByStatus['Đơn nháp'], badgeColor: 'bg-amber-100 text-amber-700 dark:bg-amber-900/50 dark:text-amber-300' },
 	];
 
-	// Stats - Only count "Đơn chốt" orders in current filtered list
-	const confirmedOrders = filteredOrders.filter(o => o.status === 'Đơn chốt');
+	const confirmedOrders = statsOrders.filter(o => o.status === 'Đơn chốt');
 	const totalConfirmedCount = confirmedOrders.length;
-	const draftOrders = filteredOrders.filter(o => o.status === 'Đơn nháp');
+	const draftOrders = statsOrders.filter(o => o.status === 'Đơn nháp');
 	const totalDraftCount = draftOrders.length;
 	const draftRevenue = draftOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
-	const totalProfit = isAdmin ? confirmedOrders.reduce((sum, o) => sum + (o.totalProfit || 0), 0) : 0;
 	const totalRevenue = confirmedOrders.reduce((sum, o) => sum + (o.totalAmount || 0), 0);
 
 	// Tiêu đề phụ cho thẻ thống kê theo khoảng thời gian
@@ -610,29 +622,32 @@ const OrderList = () => {
 				)}
 
 				{/* Stats Cards */}
-				<div className={`grid ${isAdmin ? 'grid-cols-3' : 'grid-cols-2'} gap-2 md:gap-4 mb-6`}>
+				<div className="grid grid-cols-2 lg:grid-cols-4 gap-2 md:gap-4 mb-6">
 					<StatCard
 						icon="receipt_long"
 						label={`Đơn chốt (${periodLabel})`}
 						value={totalConfirmedCount.toString()}
-						subtext={totalDraftCount > 0 ? `Đơn nháp: ${totalDraftCount} đơn (chưa tính)` : undefined}
 						color="bg-blue-50 dark:bg-blue-900/20 text-blue-600 dark:text-blue-400"
 					/>
 					<StatCard
 						icon="payments"
 						label={`Doanh thu (${periodLabel})`}
 						value={formatCompactPrice(totalRevenue)}
-						subtext={totalDraftCount > 0 ? `Đơn nháp: ${formatPrice(draftRevenue)} chưa tính vào doanh thu` : undefined}
 						color="bg-purple-50 dark:bg-purple-900/20 text-purple-600 dark:text-purple-400"
 					/>
-					{isAdmin && (
-						<StatCard
-							icon="trending_up"
-							label={`Lợi nhuận (${periodLabel})`}
-							value={formatCompactPrice(totalProfit)}
-							color="bg-pink-50 dark:bg-pink-900/20 text-pink-600 dark:text-pink-400"
-						/>
-					)}
+					<StatCard
+						icon="drafts"
+						label={`Tổng đơn nháp (${periodLabel})`}
+						value={totalDraftCount.toString()}
+						color="bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400"
+					/>
+					<StatCard
+						icon="account_balance_wallet"
+						label={`Tổng tiền đơn nháp (${periodLabel})`}
+						value={formatCompactPrice(draftRevenue)}
+						subtext="Chưa tính vào doanh thu"
+						color="bg-orange-50 dark:bg-orange-900/20 text-orange-600 dark:text-orange-400"
+					/>
 				</div>
 
 				{/* 🗂️ STATUS TABS BAR & TIME RANGE / SORT CONTROLS */}
@@ -689,9 +704,8 @@ const OrderList = () => {
 						<thead>
 							<tr className="bg-slate-50 dark:bg-slate-800/50 border-b border-slate-100 dark:border-slate-800">
 								<th className="py-3 px-4 w-[16%] min-w-[120px] text-[10px] font-black text-slate-500 dark:text-slate-500 uppercase tracking-[0.1em]">Đơn hàng</th>
-								<th className="py-3 px-4 w-[38%] min-w-[200px] text-[10px] font-black text-slate-500 dark:text-slate-500 uppercase tracking-[0.1em]">Khách hàng & Hàng hóa</th>
+								<th className="py-3 px-4 w-[51%] min-w-[200px] text-[10px] font-black text-slate-500 dark:text-slate-500 uppercase tracking-[0.1em]">Khách hàng & Hàng hóa</th>
 								<th className="py-3 px-3 w-[12%] min-w-[90px] text-[10px] font-black text-slate-500 dark:text-slate-500 uppercase tracking-[0.1em] text-center">Trạng thái</th>
-								{isAdmin && <th className="py-3 px-4 w-[13%] min-w-[100px] text-[10px] font-black text-pink-500 dark:text-pink-400 uppercase tracking-[0.1em] text-right">Lợi nhuận</th>}
 								<th className="py-3 px-4 w-[13%] min-w-[105px] text-[10px] font-black text-slate-500 dark:text-slate-500 uppercase tracking-[0.1em] text-right">Tổng tiền</th>
 								<th className="py-3 px-3 w-[8%] min-w-[65px] text-[10px] font-black text-slate-500 dark:text-slate-500 uppercase tracking-[0.1em] text-right"></th>
 							</tr>
@@ -703,14 +717,13 @@ const OrderList = () => {
 										<td className="py-3 px-4"><div className="w-20 h-4 skeleton mb-1.5" /><div className="w-24 h-3 skeleton opacity-50" /></td>
 										<td className="py-3 px-4"><div className="w-36 h-4 skeleton mb-1.5" /><div className="w-48 h-3 skeleton opacity-50" /></td>
 										<td className="py-3 px-3"><div className="w-16 h-5 skeleton mx-auto rounded-full" /></td>
-										{isAdmin && <td className="py-3 px-4"><div className="w-16 h-4 skeleton ml-auto" /></td>}
 										<td className="py-3 px-4"><div className="w-20 h-4 skeleton ml-auto" /></td>
 										<td className="py-3 px-3"><div className="w-10 h-6 skeleton ml-auto rounded-lg" /></td>
 									</tr>
 								))
 							) : paginatedOrders.length === 0 ? (
 								<tr>
-									<td colSpan={isAdmin ? 6 : 5} className="py-12 text-center">
+									<td colSpan={5} className="py-12 text-center">
 										<div className="flex flex-col items-center gap-2">
 											<span className="material-symbols-outlined text-4xl text-slate-300 dark:text-slate-600">receipt_long</span>
 											<p className="text-slate-400 dark:text-slate-500 font-medium">Không tìm thấy đơn hàng nào phù hợp</p>
@@ -758,13 +771,6 @@ const OrderList = () => {
 											{order.status || 'Mới'}
 										</span>
 									</td>
-
-									{/* Lợi nhuận Admin */}
-									{isAdmin && (
-										<td className="py-3 px-4 text-right font-black text-pink-500 dark:text-pink-400 text-xs align-top whitespace-nowrap">
-											{formatPrice(order.totalProfit || 0)}
-										</td>
-									)}
 
 									{/* Tổng tiền */}
 									<td className="py-3 px-4 text-right font-black text-slate-900 dark:text-indigo-400 text-xs align-top whitespace-nowrap">
@@ -863,13 +869,6 @@ const OrderList = () => {
 							{getItemsSummary(order) && (
 								<div className="mb-2 text-[11px] font-medium text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/80 px-2.5 py-1 rounded-lg line-clamp-1 border border-slate-100 dark:border-slate-800">
 									📦 {getItemsSummary(order)}
-								</div>
-							)}
-
-							{isAdmin && (
-								<div className="flex justify-between items-center mb-1.5 px-1">
-									<span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Lợi nhuận:</span>
-									<span className="text-xs font-black text-pink-500">{formatPrice(order.totalProfit || 0)}</span>
 								</div>
 							)}
 

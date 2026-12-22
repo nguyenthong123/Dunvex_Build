@@ -20,6 +20,7 @@
  *   không in token vào log/last_error.
  */
 import { randomUUID } from 'node:crypto';
+import { buildCorePush } from './core-map.js';
 
 export const OUTBOX_TABLE = '_outbox_events';
 
@@ -239,8 +240,15 @@ export async function runOutboxOnce(db, options = {}) {
     `SELECT DISTINCT owner_id FROM "${OUTBOX_TABLE}" WHERE status IN ('pending', 'failed') ORDER BY owner_id ASC`
   ).all().map((row) => row.owner_id);
 
+  const coreModeGate = options.coreMode === true
+    || String(env.DUNVEX_OUTBOX_CORE_MODE || '').trim() === '1';
   for (const ownerId of owners) {
     summary.owners[ownerId] = { sent: 0, stoppedAtSeq: null, reason: null };
+    if (coreModeGate && !outboxOwnerAllowlist(env).includes(String(ownerId))) {
+      summary.owners[ownerId].reason = 'owner_not_allowlisted';
+      summary.deferred++;
+      continue;
+    }
     for (let sentForOwner = 0; sentForOwner < limitPerOwner; sentForOwner++) {
       const row = db.prepare(`
         SELECT * FROM "${OUTBOX_TABLE}"
@@ -262,7 +270,11 @@ export async function runOutboxOnce(db, options = {}) {
       }
 
       const event = parseEventRow(row);
-      const body = {
+      // WEB-573: core mode (tenant test) map sang contract Core events-v2
+      // truoc khi day; mac dinh tat, chi bat bang env/options rieng.
+      const coreMode = options.coreMode === true
+        || String(env.DUNVEX_OUTBOX_CORE_MODE || '').trim() === '1';
+      let body = {
         event_id: event.event_id,
         owner_id: event.owner_id,
         seq: event.seq,
@@ -272,6 +284,33 @@ export async function runOutboxOnce(db, options = {}) {
         payload: event.payload,
         created_at: event.created_at,
       };
+      if (coreMode) {
+        const mapped = buildCorePush([event], {
+          branchId: options.branchId || env.DUNVEX_OUTBOX_BRANCH_ID || '',
+          warehouseId: options.warehouseId || env.DUNVEX_OUTBOX_WAREHOUSE_ID || '',
+          deviceId: options.deviceId || env.DUNVEX_OUTBOX_DEVICE_ID || 'legacy-outbox',
+        });
+        if (mapped.errors.length || !mapped.push.events.length) {
+          const attempts = Number(row.attempts || 0) + 1;
+          const exhausted = attempts >= maxAttempts(env);
+          db.prepare(`
+            UPDATE "${OUTBOX_TABLE}"
+            SET attempts = ?, status = ?, next_retry_at = ?, last_error = ?
+            WHERE event_id = ?
+          `).run(
+            attempts,
+            exhausted ? 'failed' : 'pending',
+            exhausted ? null : new Date(nowMs + backoffMs(attempts, env)).toISOString(),
+            safeErrorMessage(new Error(`core map: ${mapped.errors[0]?.message || 'no core event'}`), token),
+            event.event_id
+          );
+          summary.failed++;
+          summary.owners[ownerId].stoppedAtSeq = row.seq;
+          summary.owners[ownerId].reason = 'core_map_error';
+          break;
+        }
+        body = mapped.push;
+      }
       let ackBody = null;
       try {
         const controller = new AbortController();
@@ -304,6 +343,11 @@ export async function runOutboxOnce(db, options = {}) {
         }
         if (ackBody?.event_id && ackBody.event_id !== event.event_id) {
           throw new Error('receiver ack event_id mismatch');
+        }
+        const rejected = Array.isArray(ackBody?.rejected_events) ? ackBody.rejected_events : [];
+        const mine = rejected.find((item) => item?.event_id === event.event_id);
+        if (mine) {
+          throw new Error(`core rejected: ${String(mine.reason || mine.code || 'rejected').slice(0, 200)}`);
         }
       } catch (err) {
         const attempts = Number(row.attempts || 0) + 1;

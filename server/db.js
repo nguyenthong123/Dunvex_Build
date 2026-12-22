@@ -139,9 +139,18 @@ function captureOutboxEvent(collection, op, doc, previousDoc) {
   if (!entityId) return null;
   let effectiveOp = op;
   let payload;
+  // WEB-576: phieu thu/cong no/no NCC la but toan bat bien o Core, sua/xoa
+  // phai mang ban ghi cu (_before, amount/remaining cu + doi tac/don) ngay
+  // trong cung transaction de core-map sinh bu tru chenh lech. Chi khi
+  // flag bat + owner allowlist (shouldCapture o tren); flag tat khong doi.
+  const immutableLedger = ['payments', 'debts', 'supplier_debts'].includes(collection);
   if (op === 'delete' || doc?.is_deleted || doc?.deleted) {
     effectiveOp = 'delete';
-    payload = { id: entityId, ownerId, deleted: true, deletedAt: new Date().toISOString() };
+    payload = immutableLedger && (previousDoc || doc)
+      ? { ...(previousDoc || doc), id: entityId, ownerId, deleted: true, deletedAt: new Date().toISOString(), _before: previousDoc || doc }
+      : { id: entityId, ownerId, deleted: true, deletedAt: new Date().toISOString() };
+  } else if (immutableLedger && op === 'update' && previousDoc) {
+    payload = { ...doc, _before: previousDoc };
   } else {
     payload = collection === 'orders' ? orderPayload(doc) : doc;
   }

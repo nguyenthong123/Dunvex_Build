@@ -204,6 +204,39 @@ function safeErrorMessage(err, token) {
   return message.slice(0, 500);
 }
 
+// WEB-576: update/delete danh muc/don tren Core can base_version (OCC),
+// thieu thi Core reject VERSION_REQUIRED va chan ca hang FIFO sau no
+// (sua phieu thu kem update don). Worker core-mode lay version hien tai
+// tu bootstrap Core ngay truoc khi push tung su kien nhu vay; khong lay
+// duoc thi day nhu cu de Core reject ro rang + giu pending.
+const CORE_BOOTSTRAP_COLLECTION = {
+  customer: 'customers', supplier: 'suppliers', product: 'products',
+  order: 'orders', purchase_order: 'orders',
+};
+async function fetchCoreBaseVersion(event, { endpoint, token, fetchImpl, env, options }) {
+  const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
+  if (!collection || event.op === 'create') return undefined;
+  const bootstrapEndpoint = options.bootstrapEndpoint
+    || env.DUNVEX_OUTBOX_BOOTSTRAP_ENDPOINT
+    || String(endpoint).replace(/\/sync\/push$/, '/sync/bootstrap');
+  if (!bootstrapEndpoint || bootstrapEndpoint === endpoint) return undefined;
+  try {
+    const response = await fetchImpl(bootstrapEndpoint, {
+      method: 'GET',
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    });
+    if (!response.ok) return undefined;
+    const body = JSON.parse(await response.text());
+    const rows = body?.data?.[collection] || body?.[collection] || [];
+    const row = Array.isArray(rows) ? rows.find((r) => String(r.id) === String(event.entity_id)) : null;
+    const version = row?.version ?? row?.server_version ?? row?.base_version ?? row?._version;
+    return Number.isFinite(Number(version)) && version !== null && version !== undefined
+      ? Number(version) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Đẩy pending 1 lượt. Cơ chế giữ thứ tự: với từng owner, luôn lấy sự kiện
  * chưa sent có seq nhỏ nhất; nếu nó failed (hết lượt thử), chưa tới
@@ -285,12 +318,41 @@ export async function runOutboxOnce(db, options = {}) {
         created_at: event.created_at,
       };
       if (coreMode) {
+        // Luu base_version da dung vao payload: gui lai phai identical
+        // (cung event_id + cung payload) de Core dedupe, lay version moi
+        // moi lan gui lai se thanh noi dung khac va bi conflict.
+        let baseVersion = Number.isFinite(Number(event.payload?._core_base_version))
+          && event.payload?._core_base_version !== undefined
+          ? Number(event.payload._core_base_version) : undefined;
+        if (baseVersion === undefined) {
+          baseVersion = await fetchCoreBaseVersion(event, {
+            endpoint, token, fetchImpl, env, options,
+          });
+          if (baseVersion !== undefined) {
+            event.payload = { ...event.payload, _core_base_version: baseVersion };
+            updateOutboxPayload(db, event.event_id, event.payload);
+          }
+        }
         const mapped = buildCorePush([event], {
           branchId: options.branchId || env.DUNVEX_OUTBOX_BRANCH_ID || '',
           warehouseId: options.warehouseId || env.DUNVEX_OUTBOX_WAREHOUSE_ID || '',
           deviceId: options.deviceId || env.DUNVEX_OUTBOX_DEVICE_ID || 'legacy-outbox',
+          ...(baseVersion === undefined ? {} : { baseVersions: { [event.entity_id]: baseVersion } }),
         });
-        if (mapped.errors.length || !mapped.push.events.length) {
+        if (!mapped.errors.length && !mapped.push.events.length) {
+          // WEB-576: sua but toan bat bien chenh 0 (chi doi ghi chu) map
+          // ra 0 su kien Core hop le: ack noop tai cho, khong gui push rong
+          // len Core, khong ket pending.
+          db.prepare(`
+            UPDATE "${OUTBOX_TABLE}"
+            SET status = 'sent', sent_at = ?, ack = ?, last_error = NULL, next_retry_at = NULL
+            WHERE event_id = ?
+          `).run(new Date(nowMs).toISOString(), JSON.stringify({ noop: true, reason: 'no_core_event' }), event.event_id);
+          summary.sent++;
+          summary.owners[ownerId].sent++;
+          continue;
+        }
+        if (mapped.errors.length) {
           const attempts = Number(row.attempts || 0) + 1;
           const exhausted = attempts >= maxAttempts(env);
           db.prepare(`
@@ -301,7 +363,7 @@ export async function runOutboxOnce(db, options = {}) {
             attempts,
             exhausted ? 'failed' : 'pending',
             exhausted ? null : new Date(nowMs + backoffMs(attempts, env)).toISOString(),
-            safeErrorMessage(new Error(`core map: ${mapped.errors[0]?.message || 'no core event'}`), token),
+            safeErrorMessage(new Error(`core map: ${(mapped.errors[0]?.errors || []).join('; ') || 'no core event'}`), token),
             event.event_id
           );
           summary.failed++;
@@ -340,7 +402,9 @@ export async function runOutboxOnce(db, options = {}) {
         const rejected = Array.isArray(ackBody?.rejected_events)
           ? ackBody.rejected_events
           : (Array.isArray(ackBody?.data?.rejected_events) ? ackBody.data.rejected_events : []);
-        const mine = rejected.find((item) => item?.event_id === event.event_id);
+        // WEB-576: doi khach/don sinh 2 su kien con event_id:<rev|new>.
+        const mine = rejected.find((item) => item?.event_id === event.event_id
+          || String(item?.event_id || '').startsWith(`${event.event_id}:`));
         if (mine) {
           const code = String(mine.error_code || mine.reason || mine.code || 'REJECTED');
           const message = String(mine.message || mine.guidance || '');
@@ -357,6 +421,12 @@ export async function runOutboxOnce(db, options = {}) {
           throw new Error('receiver ack event_id mismatch');
         }
       } catch (err) {
+        // Version da cu (Core reject VERSION_*): bo base_version da luu
+        // de lan thu lai lay version hien tai, khong ket vinh vien.
+        if (/VERSION/.test(String(err?.message || '')) && event.payload?._core_base_version !== undefined) {
+          const { _core_base_version, ...rest } = event.payload;
+          updateOutboxPayload(db, event.event_id, rest);
+        }
         const attempts = Number(row.attempts || 0) + 1;
         const exhausted = attempts >= maxAttempts(env);
         const nextRetryAt = new Date(nowMs + backoffMs(attempts, env)).toISOString();

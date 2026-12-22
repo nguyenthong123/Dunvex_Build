@@ -161,7 +161,7 @@ test('5 thieu branch/sua bat bien/entity la: loi ro, khong sinh su kien', () => 
   const editPayment = mapOutboxEvent(
     ev(13, 'payment', 'pay-573', 'update', { amount: 45000 }), OPTS);
   assert.equal(editPayment.events.length, 0);
-  assert.match(editPayment.errors[0], /bat bien/);
+  assert.match(editPayment.errors[0], /amount cu/);
 
   const unknown = mapOutboxEvent(ev(14, 'users', 'user-573', 'create', {}), OPTS);
   assert.equal(unknown.events.length, 0);
@@ -340,6 +340,235 @@ test('8 worker core mode tenant test: day events-v2, rejected giu pending, owner
     assert.match(stillPending[0].last_error, /core rejected: MISSING_DEPENDENCY/);
     assert.match(stillPending[0].last_error, /Thieu chi nhanh/);
     evidence(8, { sent: summary.sent, syncMode: bodies[0].sync_mode, rejectedKeptPending: 1, rejected403LastError: stillPending[0].last_error, otherOwnerSkipped: true });
+  } finally {
+    database.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    delete process.env.DUNVEX_OUTBOX_ENABLED;
+    delete process.env.DUNVEX_OUTBOX_OWNER_ALLOWLIST;
+  }
+});
+
+// --- WEB-576: sua/xoa phieu thu + cong no sau moc qua _before ---
+test('9 WEB-576 sua phieu thu tang/giam/xoa: bu tru dung chenh lech, idempotent theo seq', () => {
+  const base = { customerId: 'cust-573', orderId: 'ord-573', method: 'cash' };
+  const create = mapOutboxEvent(ev(30, 'payment', 'pay-576', 'create', { ...base, amount: 40000 }), OPTS);
+  assert.deepEqual(create.errors, []);
+  // Sua tang 40.000 -> 55.000: RECEIPT them 15.000, id adj_<seq>_<id>.
+  const up = mapOutboxEvent(ev(31, 'payment', 'pay-576', 'update',
+    { ...base, amount: 55000, _before: { ...base, amount: 40000 } }), OPTS);
+  assert.deepEqual(up.errors, []);
+  assert.equal(up.events.length, 1);
+  assert.equal(up.events[0].entity_id, 'adj_31_pay-576');
+  assert.equal(up.events[0].payload.receipt_type, 'RECEIPT');
+  assert.equal(up.events[0].payload.amount, 15000);
+  // Gui lai cung su kien: cung event_id + id dieu chinh.
+  const upAgain = mapOutboxEvent(ev(31, 'payment', 'pay-576', 'update',
+    { ...base, amount: 55000, _before: { ...base, amount: 40000 } }), OPTS);
+  assert.deepEqual(upAgain.events, up.events);
+  // Sua giam 55.000 -> 50.000: REFUND 5.000.
+  const down = mapOutboxEvent(ev(32, 'payment', 'pay-576', 'update',
+    { ...base, amount: 50000, _before: { ...base, amount: 55000 } }), OPTS);
+  assert.equal(down.events[0].payload.receipt_type, 'REFUND');
+  assert.equal(down.events[0].payload.amount, 5000);
+  // Chenh 0 chi doi ghi chu: noop 0 su kien, khong loi.
+  const noop = mapOutboxEvent(ev(33, 'payment', 'pay-576', 'update',
+    { ...base, amount: 50000, note: 'doi ghi chu', _before: { ...base, amount: 50000 } }), OPTS);
+  assert.deepEqual(noop.errors, []);
+  assert.equal(noop.events.length, 0);
+  // Xoa sau khi sua: REFUND toan bo amount tai thoi diem xoa (50.000).
+  const del = mapOutboxEvent(ev(34, 'payment', 'pay-576', 'delete',
+    { ...base, amount: 50000, deleted: true, _before: { ...base, amount: 50000 } }), OPTS);
+  assert.equal(del.events[0].entity_id, 'rev_pay-576');
+  assert.equal(del.events[0].payload.amount, 50000);
+  const totals = reconcileCoreEvents([
+    ...create.events, ...up.events, ...down.events, ...del.events]);
+  assert.equal(totals.cashNet, 0);
+  // Thieu amount cu: loi ro, khong sinh su kien (worker giu pending).
+  const missing = mapOutboxEvent(ev(35, 'payment', 'pay-576', 'update', { ...base, amount: 99000 }), OPTS);
+  assert.equal(missing.events.length, 0);
+  assert.match(missing.errors[0], /_before\.amount/);
+  const missingDel = mapOutboxEvent(ev(36, 'payment', 'pay-576', 'delete', { deleted: true }), OPTS);
+  assert.equal(missingDel.events.length, 0);
+  assert.match(missingDel.errors[0], /amount cu/);
+  evidence(9, { up: 15000, down: 5000, cashNetAfterDelete: totals.cashNet });
+});
+
+test('10 WEB-576 sua cong no truc tiep + no NCC theo chenh remaining, xoa dao remaining', () => {
+  // No khach amount 60.000 remaining 50.000 (da thu 10.000): thu them
+  // lam remaining 35.000 -> RECEIPT 15.000 (khong theo amount goc).
+  const debtDown = mapOutboxEvent(ev(40, 'debt', 'debt-576', 'update', {
+    customerId: 'cust-573', orderId: 'ord-573', amount: 60000, remaining: 35000,
+    _before: { customerId: 'cust-573', orderId: 'ord-573', amount: 60000, remaining: 50000 },
+  }), OPTS);
+  assert.deepEqual(debtDown.errors, []);
+  assert.equal(debtDown.events[0].entity_id, 'adj_40_debt-576');
+  assert.equal(debtDown.events[0].payload.transaction_type, 'RECEIPT');
+  assert.equal(debtDown.events[0].payload.amount, 15000);
+  assert.equal(debtDown.events[0].payload.balance_after, 35000);
+  // Sua tang no remaining 35.000 -> 45.000: RECEIVABLE 10.000.
+  const debtUp = mapOutboxEvent(ev(41, 'debt', 'debt-576', 'update', {
+    customerId: 'cust-573', amount: 70000, remaining: 45000,
+    _before: { customerId: 'cust-573', amount: 60000, remaining: 35000 },
+  }), OPTS);
+  assert.equal(debtUp.events[0].payload.transaction_type, 'RECEIVABLE');
+  assert.equal(debtUp.events[0].payload.amount, 10000);
+  // Xoa no con remaining 45.000: dao RECEIPT 45.000 (khong phai amount 70.000).
+  const debtDel = mapOutboxEvent(ev(42, 'debt', 'debt-576', 'delete', {
+    customerId: 'cust-573', amount: 70000, remaining: 45000, deleted: true,
+    _before: { customerId: 'cust-573', amount: 70000, remaining: 45000 },
+  }), OPTS);
+  assert.equal(debtDel.events[0].entity_id, 'rev_debt-576');
+  assert.equal(debtDel.events[0].payload.amount, 45000);
+  // No NCC: remaining 150.000 -> 100.000 la PAYMENT 50.000; xoa dao 100.000.
+  const supDown = mapOutboxEvent(ev(43, 'supplier_debt', 'supdebt-576', 'update', {
+    supplierId: 'sup-573', purchaseOrderId: 'po-573', amount: 200000, remaining: 100000,
+    _before: { supplierId: 'sup-573', purchaseOrderId: 'po-573', amount: 200000, remaining: 150000 },
+  }), OPTS);
+  assert.equal(supDown.events[0].payload.transaction_type, 'PAYMENT');
+  assert.equal(supDown.events[0].payload.amount, 50000);
+  assert.equal(supDown.events[0].payload.supplier_id, 'sup-573');
+  const supDel = mapOutboxEvent(ev(44, 'supplier_debt', 'supdebt-576', 'delete', {
+    supplierId: 'sup-573', amount: 200000, remaining: 100000, deleted: true,
+    _before: { supplierId: 'sup-573', amount: 200000, remaining: 100000 },
+  }), OPTS);
+  assert.equal(supDel.events[0].payload.transaction_type, 'PAYMENT');
+  assert.equal(supDel.events[0].payload.amount, 100000);
+  // Thieu _before: loi ro giu pending. Remaining 0 xoa: noop.
+  const missing = mapOutboxEvent(ev(45, 'debt', 'debt-576', 'update',
+    { customerId: 'cust-573', amount: 60000, remaining: 1000 }), OPTS);
+  assert.equal(missing.events.length, 0);
+  assert.match(missing.errors[0], /_before/);
+  const zeroDel = mapOutboxEvent(ev(46, 'debt', 'debt-576', 'delete', {
+    customerId: 'cust-573', amount: 60000, remaining: 0, deleted: true,
+    _before: { customerId: 'cust-573', amount: 60000, remaining: 0 },
+  }), OPTS);
+  assert.deepEqual(zeroDel.errors, []);
+  assert.equal(zeroDel.events.length, 0);
+  evidence(10, { debtDown: 15000, debtUp: 10000, supDown: 50000 });
+});
+
+test('11 WEB-576 DB that: capture _before cung transaction, worker day dieu chinh + noop + thieu amount cu giu pending', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dunvex-web576-'));
+  process.env.NODE_ENV = 'test';
+  process.env.DUNVEX_DB_PATH = path.join(dir, 'test.sqlite');
+  process.env.DUNVEX_OUTBOX_ENABLED = '1';
+  const OWNER576 = 'owner-test-576';
+  process.env.DUNVEX_OUTBOX_OWNER_ALLOWLIST = OWNER576;
+  const database = await import('./db.js');
+  database.load(path.join(dir, 'no-migration.json'));
+  try {
+    database.create('customers', { ownerId: OWNER576, name: 'Khach TEST 576' }, 'cust-576');
+    database.create('payments', {
+      ownerId: OWNER576, customerId: 'cust-576', amount: 40000, method: 'cash',
+    }, 'pay-576');
+    database.create('debts', {
+      ownerId: OWNER576, customerId: 'cust-576', amount: 60000, remaining: 60000,
+    }, 'debt-576');
+    // Sua phieu thu 40.000 -> 55.000 + no remaining 60.000 -> 45.000.
+    database.update('payments', 'pay-576', { ownerId: OWNER576, amount: 55000 });
+    database.update('debts', 'debt-576', { ownerId: OWNER576, remaining: 45000 });
+    const events = database.listOutboxEvents(OWNER576);
+    const payUpd = events.find((e) => e.entity === 'payment' && e.op === 'update');
+    assert.equal(payUpd.payload.amount, 55000);
+    assert.equal(payUpd.payload._before.amount, 40000);
+    const debtUpd = events.find((e) => e.entity === 'debt' && e.op === 'update');
+    assert.equal(debtUpd.payload._before.remaining, 60000);
+    // Worker core mode mock: dieu chinh cash +15.000, ledger RECEIPT 15.000.
+    const bodies = [];
+    const okFetch = async (url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ accepted: 1, rejected_events: [] }) };
+    };
+    const summary = await database.runOutboxOnce({
+      endpoint: 'https://core-test.invalid/api/v1/app/sync/push',
+      coreMode: true, branchId: OPTS.branchId, warehouseId: OPTS.warehouseId,
+      fetchImpl: okFetch,
+    });
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.sent, events.length);
+    const pushed = bodies.flatMap((b) => b.events);
+    const cashAdj = pushed.find((e) => e.entity_id === `adj_${payUpd.seq}_pay-576`);
+    assert.equal(cashAdj.payload.receipt_type, 'RECEIPT');
+    assert.equal(cashAdj.payload.amount, 15000);
+    const debtAdj = pushed.find((e) => e.entity_id === `adj_${debtUpd.seq}_debt-576`);
+    assert.equal(debtAdj.payload.transaction_type, 'RECEIPT');
+    assert.equal(debtAdj.payload.amount, 15000);
+    // Sua chi ghi chu (chenh 0): worker ack noop, khong gui push rong.
+    database.update('payments', 'pay-576', { ownerId: OWNER576, note: 'chi doi ghi chu' });
+    const bodiesBefore = bodies.length;
+    const noopSummary = await database.runOutboxOnce({
+      endpoint: 'https://core-test.invalid/api/v1/app/sync/push',
+      coreMode: true, branchId: OPTS.branchId, warehouseId: OPTS.warehouseId,
+      fetchImpl: okFetch,
+    });
+    assert.equal(noopSummary.sent, 1);
+    assert.equal(bodies.length, bodiesBefore);
+    assert.equal(database.countOutboxEvents({ ownerId: OWNER576, status: 'pending' }), 0);
+    // Xoa phieu thu: payload delete mang amount cu, REFUND 55.000.
+    assert.equal(database.remove('payments', 'pay-576'), true);
+    const delEvent = database.listOutboxEvents(OWNER576)
+      .find((e) => e.entity === 'payment' && e.op === 'delete');
+    assert.equal(delEvent.payload._before.amount, 55000);
+    const delSummary = await database.runOutboxOnce({
+      endpoint: 'https://core-test.invalid/api/v1/app/sync/push',
+      coreMode: true, branchId: OPTS.branchId, warehouseId: OPTS.warehouseId,
+      fetchImpl: okFetch,
+    });
+    assert.equal(delSummary.sent, 1);
+    const refund = bodies.flatMap((b) => b.events).find((e) => e.entity_id === 'rev_pay-576');
+    assert.equal(refund.payload.receipt_type, 'REFUND');
+    assert.equal(refund.payload.amount, 55000);
+    evidence(11, { cashAdj: 15000, debtAdj: 15000, refund: 55000, noopAck: true });
+  } finally {
+    database.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    delete process.env.DUNVEX_OUTBOX_ENABLED;
+    delete process.env.DUNVEX_OUTBOX_OWNER_ALLOWLIST;
+  }
+});
+
+test('12 WEB-576 worker lay base_version tu bootstrap Core cho update don (OCC)', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dunvex-web576-occ-'));
+  const OWNER_OCC = 'owner-test-576-occ';
+  process.env.NODE_ENV = 'test';
+  process.env.DUNVEX_DB_PATH = path.join(dir, 'test.sqlite');
+  process.env.DUNVEX_OUTBOX_ENABLED = '1';
+  process.env.DUNVEX_OUTBOX_OWNER_ALLOWLIST = OWNER_OCC;
+  const database = await import('./db.js');
+  database.load(path.join(dir, 'no-migration.json'));
+  try {
+    database.create('orders', {
+      ownerId: OWNER_OCC, orderCode: 'TEST-WEB576-OCC', customerId: 'cust-occ',
+      totalAmount: 100000, paidAmount: 40000,
+    }, 'ord-occ-576');
+    database.update('orders', 'ord-occ-576', { ownerId: OWNER_OCC, paidAmount: 55000 });
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+      calls.push({ url, method: init?.method || 'GET', body: init?.body ? JSON.parse(init.body) : null });
+      if (String(url).endsWith('/sync/bootstrap')) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ data: { orders: [{ id: 'ord-occ-576', version: 3 }] } }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ accepted: 1, rejected_events: [] }) };
+    };
+    const summary = await database.runOutboxOnce({
+      endpoint: 'https://core-test.invalid/api/v1/app/sync/push',
+      coreMode: true, branchId: OPTS.branchId, warehouseId: OPTS.warehouseId,
+      fetchImpl,
+    });
+    assert.equal(summary.failed, 0);
+    assert.equal(summary.sent, 2);
+    const pushes = calls.filter((c) => c.method === 'POST');
+    assert.equal(pushes.length, 2);
+    assert.equal('base_version' in pushes[0].body.events[0].payload, false);
+    assert.equal(pushes[1].body.events[0].payload.base_version, 3);
+    assert.equal(pushes[1].body.events[0].payload.paid_amount, 55000);
+    evidence(12, { baseVersion: 3, bootstrapCalls: calls.filter((c) => c.method === 'GET').length });
   } finally {
     database.close();
     fs.rmSync(dir, { recursive: true, force: true });

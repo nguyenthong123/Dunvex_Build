@@ -14,8 +14,15 @@
  *   sự kiện (seq đó phải dừng, không đẩy lệch tiền/nợ/tồn).
  * - cash_entries + debts_ledger bất biến trên Core: xoá phiếu thu sinh
  *   phiếu REFUND bù trừ id xác định rev_<id>; xoá công nợ sinh bút toán
- *   đảo RECEIPT id rev_<id>. Gửi lại cùng event_id/id bù trừ thì Core
- *   dedupe (idempotent), không nhân đôi tiền.
+ *   đảo RECEIPT/PAYMENT id rev_<id> theo remaining cũ. Gửi lại cùng
+ *   event_id/id bù trừ thì Core dedupe (idempotent), không nhân đôi tiền.
+ * - WEB-576 sửa phiếu thu/công nợ sau mốc: outbox mang _before (amount/
+ *   remaining cũ, ghi cùng transaction ở db.js); map sinh bút toán bù
+ *   trừ đúng phần chênh lệch id adj_<seq>_<id> (tăng thu -> RECEIPT thêm
+ *   phần tăng, giảm thu -> REFUND phần giảm; nợ theo chênh remaining).
+ *   Thiếu _before/amount cũ -> errors, giữ pending, không đẩy lệch.
+ *   Chênh 0 + không đổi đối tác/đơn -> không sinh sự kiện (worker ack
+ *   noop). Đổi đối tác/đơn -> đảo toàn bộ cũ + ghi mới toàn bộ.
  * - purchase_order -> orders order_type PURCHASE (v2 không có entity PO
  *   riêng); supplier_debt -> debts_ledger kèm supplier_id.
  * - payment chỉ map sang cash_entries, debt chỉ map sang debts_ledger:
@@ -172,93 +179,184 @@ function mapOrder(event, options, warnings, purchase) {
   }, base))];
 }
 
+function beforeOf(p) {
+  const before = p?._before || p?.before;
+  return before && typeof before === 'object' ? before : null;
+}
+
+function hasNum(...values) {
+  return values.some((v) => v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v)));
+}
+
+// Id but toan dieu chinh xac dinh theo seq outbox: gui lai cung su kien
+// cho cung id + cung event_id de Core dedupe, sua nhieu lan moi lan 1 seq.
+function adjId(event) {
+  return `adj_${event.seq ?? event.event_id}_${event.entity_id}`;
+}
+
 function mapPayment(event, options, errors) {
   const p = event.payload || {};
-  const branchId = str(p.branch_id, p.branchId, options.branchId);
-  const amount = num(p.amount);
+  const before = beforeOf(p);
+  const branchId = str(p.branch_id, p.branchId, before?.branch_id, before?.branchId, options.branchId);
   const createdAt = str(p.created_at, p.createdAt, p.date, event.created_at);
   if (!branchId) {
     errors.push(`payment:${event.entity_id} thieu branch_id, cash_entries Core bat buoc chi nhanh`);
     return [];
   }
-  if (!(amount > 0)) {
-    errors.push(`payment:${event.entity_id} amount phai > 0`);
-    return [];
-  }
+  const cash = (id, receiptType, amount, src, note, eventId) => coreEvent(event, 'cash_entries', id, 'UPSERT', {
+    id,
+    branch_id: branchId,
+    order_id: str(src.order_id, src.orderId),
+    partner_id: str(src.partner_id, src.partnerId, src.customer_id, src.customerId),
+    receipt_type: receiptType,
+    amount,
+    payment_method: str(src.payment_method, src.method, 'CASH').toUpperCase(),
+    notes: note,
+    created_at: createdAt,
+    extra_data: legacyExtra(event, { original_voucher_id: String(event.entity_id) }),
+  }, eventId);
   if (event.op === 'create') {
-    return [coreEvent(event, 'cash_entries', event.entity_id, 'UPSERT', {
-      id: String(event.entity_id),
-      branch_id: branchId,
-      order_id: str(p.order_id, p.orderId),
-      partner_id: str(p.partner_id, p.partnerId, p.customer_id, p.customerId),
-      receipt_type: 'RECEIPT',
-      amount,
-      payment_method: str(p.payment_method, p.method, 'CASH').toUpperCase(),
-      notes: str(p.notes, p.note),
-      created_at: createdAt,
-      extra_data: legacyExtra(event),
-    })];
+    const amount = num(p.amount);
+    if (!(amount > 0)) {
+      errors.push(`payment:${event.entity_id} amount phai > 0`);
+      return [];
+    }
+    return [cash(String(event.entity_id), 'RECEIPT', amount, p, str(p.notes, p.note))];
   }
   if (event.op === 'delete') {
-    // Cash bat bien: khong DELETE, sinh REFUND bu tru id xac dinh.
+    // Cash bat bien: khong DELETE, sinh REFUND bu tru id xac dinh theo
+    // amount tai thoi diem xoa (_before.amount, payload cu fallback).
+    const amount = num(before?.amount, p.amount);
+    if (!hasNum(before?.amount, p.amount) || !(amount > 0)) {
+      errors.push(`payment:${event.entity_id} xoa phieu thu thieu amount cu (_before.amount), giu pending khong day lech tien`);
+      return [];
+    }
     const refundId = `rev_${event.entity_id}`;
-    return [coreEvent(event, 'cash_entries', refundId, 'UPSERT', {
-      id: refundId,
-      branch_id: branchId,
-      order_id: str(p.order_id, p.orderId),
-      partner_id: str(p.partner_id, p.partnerId, p.customer_id, p.customerId),
-      receipt_type: 'REFUND',
-      amount,
-      payment_method: str(p.payment_method, p.method, 'CASH').toUpperCase(),
-      notes: `Hoan phieu thu ${event.entity_id} (xoa o app cu)`,
-      created_at: createdAt,
-      extra_data: legacyExtra(event, { original_voucher_id: String(event.entity_id) }),
-    })];
+    return [cash(refundId, 'REFUND', amount, before || p,
+      `Hoan phieu thu ${event.entity_id} (xoa o app cu)`)];
   }
-  errors.push(`payment:${event.entity_id} sua phieu thu bat bien can amount cu de sinh bu tru, outbox snapshot khong co`);
+  if (event.op === 'update') {
+    if (!before || !hasNum(before.amount)) {
+      errors.push(`payment:${event.entity_id} sua phieu thu thieu amount cu (_before.amount) de sinh bu tru chenh lech, giu pending khong day lech tien`);
+      return [];
+    }
+    const oldAmount = num(before.amount);
+    const newAmount = num(p.amount);
+    if (!hasNum(p.amount) || newAmount < 0 || oldAmount < 0) {
+      errors.push(`payment:${event.entity_id} amount moi/cu khong hop le (${oldAmount} -> ${p.amount})`);
+      return [];
+    }
+    const oldPartner = str(before.partner_id, before.partnerId, before.customer_id, before.customerId);
+    const newPartner = str(p.partner_id, p.partnerId, p.customer_id, p.customerId);
+    const oldOrder = str(before.order_id, before.orderId);
+    const newOrder = str(p.order_id, p.orderId);
+    const refChanged = (oldPartner && newPartner && oldPartner !== newPartner)
+      || (oldOrder && newOrder && oldOrder !== newOrder);
+    const id = adjId(event);
+    if (refChanged) {
+      // Doi khach/don: dao toan bo phieu cu, ghi phieu moi toan bo.
+      const events = [];
+      if (oldAmount > 0) events.push(cash(`${id}_rev`, 'REFUND', oldAmount, before,
+        `Dao phieu thu ${event.entity_id} do doi khach/don o app cu`, `${event.event_id}:rev`));
+      if (newAmount > 0) events.push(cash(`${id}_new`, 'RECEIPT', newAmount, p,
+        `Phieu thu ${event.entity_id} sau doi khach/don o app cu`, `${event.event_id}:new`));
+      return events;
+    }
+    const diff = newAmount - oldAmount;
+    if (diff === 0) return []; // chi doi ghi chu/phuong thuc: cash bat bien, noop
+    return [cash(id, diff > 0 ? 'RECEIPT' : 'REFUND', Math.abs(diff), p,
+      `Dieu chinh phieu thu ${event.entity_id}: ${oldAmount} -> ${newAmount} o app cu`)];
+  }
+  errors.push(`payment:${event.entity_id} op chua ho tro: ${event.op}`);
   return [];
 }
 
 function mapDebt(event, options, errors, supplier) {
   const p = event.payload || {};
-  const amount = num(p.amount);
-  if (!(amount > 0)) {
-    errors.push(`${event.entity}:${event.entity_id} amount phai > 0`);
-    return [];
-  }
-  const common = {
-    customer_id: supplier ? '' : str(p.customer_id, p.customerId),
-    supplier_id: supplier ? str(p.supplier_id, p.supplierId) : '',
-    order_id: str(p.order_id, p.orderId, p.purchaseOrderId, p.purchase_order_id),
-    branch_id: str(p.branch_id, p.branchId, options.branchId),
-    balance_after: num(p.balance_after, p.balanceAfter, p.remaining),
-    note: str(p.note, p.notes),
-    updated_at: str(p.updated_at, p.updatedAt, event.created_at),
-  };
+  const before = beforeOf(p);
+  const reduceType = supplier ? 'PAYMENT' : 'RECEIPT';
+  const commonOf = (src) => ({
+    customer_id: supplier ? '' : str(src.customer_id, src.customerId),
+    supplier_id: supplier ? str(src.supplier_id, src.supplierId) : '',
+    order_id: str(src.order_id, src.orderId, src.purchaseOrderId, src.purchase_order_id),
+    branch_id: str(src.branch_id, src.branchId, options.branchId),
+    note: str(src.note, src.notes),
+    updated_at: str(src.updated_at, src.updatedAt, event.created_at),
+  });
+  const ledger = (id, type, amount, src, balanceAfter, note, eventId) => coreEvent(
+    event, 'debts_ledger', id, 'UPSERT', {
+      id,
+      transaction_code: id,
+      transaction_type: type,
+      amount,
+      ...commonOf(src),
+      balance_after: balanceAfter,
+      note,
+      extra_data: legacyExtra(event, { original_voucher_id: String(event.entity_id) }),
+    }, eventId);
+  // Ledger rong phai bang remaining (snapshot WEB-575): sua/xoa dao theo
+  // chenh remaining, khong theo amount goc khi da thu/tra mot phan.
+  const remainingOf = (src) => (hasNum(src?.remaining, src?.balanceAfter, src?.balance_after)
+    ? num(src.remaining, src.balanceAfter, src.balance_after)
+    : (hasNum(src?.amount) ? num(src.amount) : null));
   if (event.op === 'create') {
+    const amount = num(p.amount);
+    if (!(amount > 0)) {
+      errors.push(`${event.entity}:${event.entity_id} amount phai > 0`);
+      return [];
+    }
     return [coreEvent(event, 'debts_ledger', event.entity_id, 'UPSERT', {
       id: String(event.entity_id),
       transaction_code: str(p.transaction_code, p.code, event.entity_id),
       transaction_type: str(p.transaction_type, p.type, 'RECEIVABLE').toUpperCase(),
       amount,
-      ...common,
+      ...commonOf(p),
+      balance_after: num(p.balance_after, p.balanceAfter, p.remaining),
       extra_data: legacyExtra(event),
     })];
   }
   if (event.op === 'delete') {
+    const remaining = remainingOf(before || p);
+    if (remaining === null || remaining < 0) {
+      errors.push(`${event.entity}:${event.entity_id} xoa cong no thieu remaining/amount cu (_before), giu pending khong day lech no`);
+      return [];
+    }
+    if (remaining === 0) return []; // da thu/tra du: ledger rong da 0, noop
     const reversalId = `rev_${event.entity_id}`;
-    return [coreEvent(event, 'debts_ledger', reversalId, 'UPSERT', {
-      id: reversalId,
-      transaction_code: reversalId,
-      transaction_type: 'RECEIPT',
-      amount,
-      ...common,
-      balance_after: 0,
-      note: `Dao cong no ${event.entity_id} (xoa o app cu)`,
-      extra_data: legacyExtra(event, { original_voucher_id: String(event.entity_id) }),
-    })];
+    return [ledger(reversalId, reduceType, remaining, before || p, 0,
+      `Dao cong no ${event.entity_id} (xoa o app cu)`)];
   }
-  errors.push(`${event.entity}:${event.entity_id} sua cong no bat bien can DEBT_ADJUSTMENT + amount cu, outbox snapshot khong co`);
+  if (event.op === 'update') {
+    if (!before) {
+      errors.push(`${event.entity}:${event.entity_id} sua cong no thieu ban ghi cu (_before.remaining/amount) de sinh bu tru chenh lech, giu pending khong day lech no`);
+      return [];
+    }
+    const oldRemaining = remainingOf(before);
+    const newRemaining = remainingOf(p);
+    if (oldRemaining === null || newRemaining === null || oldRemaining < 0 || newRemaining < 0) {
+      errors.push(`${event.entity}:${event.entity_id} remaining moi/cu khong hop le (${oldRemaining} -> ${newRemaining})`);
+      return [];
+    }
+    const partnerOf = (src) => (supplier
+      ? str(src.supplier_id, src.supplierId)
+      : str(src.customer_id, src.customerId));
+    const oldPartner = partnerOf(before);
+    const newPartner = partnerOf(p);
+    const id = adjId(event);
+    if (oldPartner && newPartner && oldPartner !== newPartner) {
+      const events = [];
+      if (oldRemaining > 0) events.push(ledger(`${id}_rev`, reduceType, oldRemaining, before, 0,
+        `Dao cong no ${event.entity_id} do doi doi tac o app cu`, `${event.event_id}:rev`));
+      if (newRemaining > 0) events.push(ledger(`${id}_new`, 'RECEIVABLE', newRemaining, p, newRemaining,
+        `Cong no ${event.entity_id} sau doi doi tac o app cu`, `${event.event_id}:new`));
+      return events;
+    }
+    const diff = newRemaining - oldRemaining;
+    if (diff === 0) return []; // amount/ghi chu doi, so du khong doi: noop
+    return [ledger(id, diff > 0 ? 'RECEIVABLE' : reduceType, Math.abs(diff), p, newRemaining,
+      `Dieu chinh cong no ${event.entity_id}: remaining ${oldRemaining} -> ${newRemaining} o app cu`)];
+  }
+  errors.push(`${event.entity}:${event.entity_id} op chua ho tro: ${event.op}`);
   return [];
 }
 

@@ -31,6 +31,13 @@ export const OUTBOX_COLLECTIONS = Object.freeze({
   suppliers: 'supplier',
   products: 'product',
   orders: 'order',
+  // Lat phieu thu/ton (WEB-572 tiep): phieu thu, cong no khach, ton kho,
+  // don nhap NCC (dong PO nhung trong doc), cong no NCC.
+  payments: 'payment',
+  debts: 'debt',
+  inventory_logs: 'inventory_log',
+  purchase_orders: 'purchase_order',
+  supplier_debts: 'supplier_debt',
 });
 
 const SENSITIVE_KEY = /(pass(word)?|token|secret|api[_-]?key|auth|session|license|credential|private[_-]?key)/i;

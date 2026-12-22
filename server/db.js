@@ -105,7 +105,8 @@ function runInTransaction(callback) {
 
 // --- WEB-572 outbox capture (diem bat chung) ---
 // Chi bat khi flag bat + owner trong allowlist + collection trong allowlist
-// (customers/suppliers/products/orders). Flag tat / owner ngoai allowlist:
+// (customers/suppliers/products/orders + payments/debts/inventory_logs/
+// purchase_orders/supplier_debts). Flag tat / owner ngoai allowlist:
 // duong ghi giu nguyen nhu cu, khong sinh su kien, khong day.
 
 function orderItemsFor(orderId, ownerId) {

@@ -277,15 +277,26 @@ export function buildSnapshot(records, options = {}) {
   }
   const supplierIds = new Set(sorted('suppliers').map((d) => String(d.id)));
   const supplierTarget = new Map([...supplierIds, ...legacySuppliers.keys()].map((id) => [id, 0]));
+  // WEB-582: NCC dang ky lay dich catalog totalDebt (man danh sach NCC
+  // authoritative). PO - payment bo debt_increase ghi no bo sung da tra du
+  // (Nhat Dang ANH HOANG ANH) lam dich am sai. NCC legacy khong catalog
+  // van PO Hoan thanh - payment.
+  const catalogSupplierIds = new Set();
+  for (const doc of sorted('suppliers')) {
+    if (doc.totalDebt === undefined && doc.total_debt === undefined) continue;
+    const sid = String(doc.id);
+    catalogSupplierIds.add(sid);
+    supplierTarget.set(sid, num(doc.totalDebt, doc.total_debt));
+  }
   for (const doc of sorted('purchase_orders')) {
     const sid = String(doc.supplierId || doc.supplier_id || '');
-    if (doc.status === 'Hoàn thành' && supplierTarget.has(sid)) {
+    if (doc.status === 'Hoàn thành' && supplierTarget.has(sid) && !catalogSupplierIds.has(sid)) {
       supplierTarget.set(sid, supplierTarget.get(sid) + num(doc.totalAmount, doc.total_amount));
     }
   }
   for (const doc of sorted('supplier_debts')) {
     const sid = String(doc.supplierId || doc.supplier_id || '');
-    if (doc.type === 'payment' && supplierTarget.has(sid)) {
+    if (doc.type === 'payment' && supplierTarget.has(sid) && !catalogSupplierIds.has(sid)) {
       supplierTarget.set(sid, supplierTarget.get(sid) - num(doc.amount));
     }
   }

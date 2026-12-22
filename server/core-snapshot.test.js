@@ -276,7 +276,7 @@ test('8 WEB-581 shape that: dich man cu, vang lai, tra thua, NCC lech ledger, ex
   };
   const snap = buildSnapshot(rec, OPTS);
   assert.deepEqual(snap.errors, []);
-  assert.deepEqual(snap.targets, { customerNet: 0, customerPositive: 300, supplierNet: 1500 });
+  assert.deepEqual(snap.targets, { customerNet: 0, customerPositive: 300, supplierNet: 999 });
   assert.equal(snap.counts.guestCustomers, 1);
   const guest = snap.events.find((e) => e.entity_type === 'customers' && e.entity_id === 'guest_Anh X');
   assert.ok(guest);
@@ -291,9 +291,41 @@ test('8 WEB-581 shape that: dich man cu, vang lai, tra thua, NCC lech ledger, ex
     const sign = ['RECEIVABLE', 'PAYABLE'].includes(e.payload.transaction_type) ? 1 : -1;
     net[partner] = (net[partner] || 0) + sign * e.payload.amount;
   }
-  assert.deepEqual(net, { c1: -300, 'guest_Anh X': 300, s1: 1500 });
+  assert.deepEqual(net, { c1: -300, 'guest_Anh X': 300, s1: 999 });
   const stock = snap.events.filter((e) => e.entity_type === 'inventory_transactions')
     .reduce((sum, e) => sum + e.payload.quantity, 0);
   assert.equal(stock, 7);
   assert.equal(snap.events.some((e) => e.entity_id === 'log-del'), false);
+});
+
+
+test('9 WEB-582 NCC catalog totalDebt: ghi no bo sung tra du = 0, THONG 793500', () => {
+  const snap = buildSnapshot({
+    customers: [], products: [], orders: [], payments: [], debts: [],
+    inventory_logs: [], order_items: [],
+    suppliers: [
+      { id: 'anh', ownerId: OWNER, name: 'ANH HOANG ANH', totalDebt: 0 },
+      { id: 'thong', ownerId: OWNER, name: 'THONG', totalDebt: 793500 },
+    ],
+    purchase_orders: [
+      { id: 'po-thong', ownerId: OWNER, supplierId: 'thong', status: 'Hoàn thành', totalAmount: 793500, items: [] },
+    ],
+    supplier_debts: [
+      { id: 'sd-anh-1', ownerId: OWNER, supplierId: 'anh', type: 'debt_increase', amount: 374958358 },
+      { id: 'sd-anh-2', ownerId: OWNER, supplierId: 'anh', type: 'payment', amount: 74958358 },
+      { id: 'sd-anh-3', ownerId: OWNER, supplierId: 'anh', type: 'payment', amount: 300000000 },
+      { id: 'sd-thong', ownerId: OWNER, supplierId: 'thong', type: 'debt_increase', amount: 793500 },
+    ],
+  }, OPTS);
+  assert.deepEqual(snap.errors, []);
+  assert.equal(snap.targets.supplierNet, 793500);
+  const net = {};
+  for (const e of snap.events.filter((x) => x.entity_type === 'debts_ledger')) {
+    const partner = e.payload.supplier_id;
+    const sign = e.payload.transaction_type === 'PAYABLE' ? 1 : -1;
+    net[partner] = (net[partner] || 0) + sign * e.payload.amount;
+  }
+  assert.deepEqual(net, { anh: 0, thong: 793500 });
+  assert.equal(snap.opening.debtAdjustments.filter((a) => a.kind === 'supplier').length, 0);
+  evidence(9, { supplierNet: snap.targets.supplierNet, net });
 });

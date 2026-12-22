@@ -350,6 +350,7 @@ export async function runOutboxOnce(db, options = {}) {
           warehouseId: options.warehouseId || env.DUNVEX_OUTBOX_WAREHOUSE_ID || '',
           deviceId: options.deviceId || env.DUNVEX_OUTBOX_DEVICE_ID || 'legacy-outbox',
           employeeMap: options.employeeMap || parseEmployeeMap(env.DUNVEX_OUTBOX_EMPLOYEE_MAP_JSON),
+          restoreEpoch: options.restoreEpoch || Number(env.DUNVEX_OUTBOX_RESTORE_EPOCH) || 0,
           ...(baseVersion === undefined ? {} : { baseVersions: { [event.entity_id]: baseVersion } }),
         });
         if (!mapped.errors.length && !mapped.push.events.length) {

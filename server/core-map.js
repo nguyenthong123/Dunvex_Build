@@ -127,8 +127,8 @@ function mapCatalog(event, options, warnings) {
       phone: str(p.phone),
       address: str(p.address),
       ...(event.entity === 'customer'
-        ? { current_debt: num(p.current_debt, p.currentDebt, p.debt) }
-        : { debt_amount: num(p.debt_amount, p.debtAmount, p.debt) }),
+        ? { current_debt: num(p.current_debt, p.currentDebt, p.debt, p.totalDebt) }
+        : { debt_amount: num(p.debt_amount, p.debtAmount, p.debt, p.totalDebt) }),
       extra_data: legacyExtra(event),
       updated_at: str(p.updated_at, p.updatedAt, event.created_at),
       is_deleted: deleted,
@@ -141,9 +141,9 @@ function mapCatalog(event, options, warnings) {
     name: str(p.name),
     unit: str(p.unit),
     current_stock: num(p.current_stock, p.currentStock, p.stock, p.quantity),
-    cost_price: num(p.cost_price, p.costPrice, p.importPrice),
-    selling_price: num(p.selling_price, p.sellingPrice, p.price),
-    retail_price: num(p.retail_price, p.retailPrice, p.price),
+    cost_price: num(p.cost_price, p.costPrice, p.importPrice, p.priceImport),
+    selling_price: num(p.selling_price, p.sellingPrice, p.price, p.priceSell),
+    retail_price: num(p.retail_price, p.retailPrice, p.price, p.priceSell), 
     barcode: str(p.barcode),
     extra_data: legacyExtra(event),
     updated_at: str(p.updated_at, p.updatedAt, event.created_at),
@@ -271,6 +271,35 @@ function mapPayment(event, options, errors) {
   return [];
 }
 
+/**
+ * WEB-581: dau so du cua 1 but toan no app cu. Type that o Thach Cao:
+ * debt_increase/payment/payment_reversal/adjustment(signedAmount) va
+ * supplier cancellation (dieu chinh giam PO); ban ghi test cu khong type
+ * chi co status chua tra/da tra. Core chi cong RECEIVABLE/PAYABLE va tru
+ * RECEIPT/PAYMENT, type khac delta 0 im lang -> phai chuan hoa o day,
+ * type la tra null de ben goi dung pending, khong day lech no.
+ */
+export function legacyDebtDelta(doc) {
+  const type = str(doc?.transaction_type, doc?.type).toLowerCase();
+  const amount = num(doc?.amount);
+  if (type === 'adjustment') {
+    return hasNum(doc?.signedAmount, doc?.signed_amount)
+      ? num(doc.signedAmount, doc.signed_amount) : null;
+  }
+  const increase = ['debt_increase', 'receivable', 'charge', 'opening_balance',
+    'payable', 'payment_reversal'];
+  const decrease = ['payment', 'receipt', 'thu_tien', 'return', 'cancellation'];
+  if (increase.includes(type)) return amount;
+  if (decrease.includes(type)) return -amount;
+  if (!type) {
+    const status = str(doc?.status).toLowerCase();
+    if (status.includes('chưa trả') || status.includes('chua tra')) return amount;
+    if (status.includes('đã trả') || status.includes('da tra')) return -amount;
+    return amount; // mac dinh cu: ghi no khong type = tang no
+  }
+  return null;
+}
+
 function mapDebt(event, options, errors, supplier) {
   const p = event.payload || {};
   const before = beforeOf(p);
@@ -300,21 +329,28 @@ function mapDebt(event, options, errors, supplier) {
     ? num(src.remaining, src.balanceAfter, src.balance_after)
     : (hasNum(src?.amount) ? num(src.amount) : null));
   if (event.op === 'create') {
-    const rawAmount = num(p.amount);
-    if (rawAmount === 0) return []; // ghi no 0d app cu: noop, khong loi
-    // WEB-580: payment am o app cu la dao thu (huy mot but toan thu truoc),
-    // ghi lai thanh tang no dung so tien; NCC thi tang no phai tra.
-    const amount = Math.abs(rawAmount);
-    const rawType = str(p.transaction_type, p.type, 'RECEIVABLE').toUpperCase();
-    const txType = rawAmount < 0 ? (supplier ? 'PAYABLE' : 'RECEIVABLE') : rawType;
+    const delta = legacyDebtDelta(p);
+    if (delta === null) {
+      errors.push(`${event.entity}:${event.entity_id} type cong no chua ro (${str(p.type, p.transaction_type, p.status) || 'trong'}), giu pending khong day lech no`);
+      return [];
+    }
+    if (delta === 0) return []; // ghi no 0d app cu: noop, khong loi
+    // WEB-581: chuan hoa ve type Core cong/tru so du; payment am thanh
+    // tang no (dao thu), adjustment theo signedAmount, cancellation
+    // NCC thanh giam no phai tra. Type goc giu trong extra_data.
+    const txType = delta > 0 ? (supplier ? 'PAYABLE' : 'RECEIVABLE') : reduceType;
     return [coreEvent(event, 'debts_ledger', event.entity_id, 'UPSERT', {
       id: String(event.entity_id),
       transaction_code: str(p.transaction_code, p.code, event.entity_id),
       transaction_type: txType,
-      amount,
+      amount: Math.abs(delta),
       ...commonOf(p),
       balance_after: num(p.balance_after, p.balanceAfter, p.remaining),
-      extra_data: legacyExtra(event),
+      extra_data: legacyExtra(event, {
+        legacy_type: str(p.type, p.transaction_type),
+        legacy_signed_amount: hasNum(p.signedAmount) ? num(p.signedAmount) : undefined,
+        legacy_status: str(p.status),
+      }),
     })];
   }
   if (event.op === 'delete') {
@@ -362,30 +398,48 @@ function mapDebt(event, options, errors, supplier) {
   return [];
 }
 
+/** WEB-581: dau ton cua 1 dong log app cu (type that Thach Cao). */
+export function legacyInventoryDelta(log, item) {
+  const src = item || log || {};
+  const rawQty = num(src.quantity, src.qty, log?.quantity, log?.qty);
+  const type = str(log?.type).toLowerCase();
+  const direction = str(log?.direction).toLowerCase();
+  if (direction === 'out' || type === 'out' || type === 'export') return -Math.abs(rawQty);
+  if (type === 'audit' && str(log?.diffType).toLowerCase() === 'decrease') return -Math.abs(rawQty);
+  if (rawQty < 0) return rawQty;
+  return Math.abs(rawQty);
+}
+
 function mapInventory(event, options) {
   const p = event.payload || {};
   const deleted = event.op === 'delete';
-  const direction = str(p.direction, p.type).toLowerCase();
-  const rawQty = num(p.quantity, p.qty);
-  const signed = direction === 'out' || rawQty < 0 ? -Math.abs(rawQty) : Math.abs(rawQty);
-  return [coreEvent(event, 'inventory_transactions', event.entity_id, deleted ? 'DELETE' : 'UPSERT', {
-    id: String(event.entity_id),
-    transaction_code: str(p.transaction_code, p.code, event.entity_id),
-    product_id: str(p.product_id, p.productId),
-    transaction_type: signed < 0 ? 'OUT' : 'IN',
-    quantity: signed,
-    stock_after: num(p.stock_after, p.stockAfter),
-    warehouse_id: str(p.warehouse_id, p.warehouseId, options.warehouseId),
-    branch_id: str(p.branch_id, p.branchId, options.branchId),
-    extra_data: legacyExtra(event, {
-      reference_type: str(p.referenceType, p.reference_type),
-      reference_id: str(p.referenceId, p.reference_id),
-      stock_before: num(p.stockBefore, p.stock_before),
-    }),
-    created_at: str(p.created_at, p.createdAt, event.created_at),
-    updated_at: str(p.updated_at, p.updatedAt, event.created_at),
-    is_deleted: deleted,
-  })];
+  // Log xuat kho cu gom nhieu SP trong items[]: mo thanh tung but toan
+  // id xac dinh <log>_<i> de Core cong ton tung SP, nap lai dedupe.
+  const lines = Array.isArray(p.items) && p.items.length && !str(p.product_id, p.productId)
+    ? p.items.map((item, i) => ({ item, id: `${event.entity_id}_${i}` }))
+    : [{ item: null, id: String(event.entity_id) }];
+  return lines.map(({ item, id }) => {
+    const signed = legacyInventoryDelta(p, item);
+    return coreEvent(event, 'inventory_transactions', id, deleted ? 'DELETE' : 'UPSERT', {
+      id,
+      transaction_code: str(p.transaction_code, p.code, id),
+      product_id: str(item?.product_id, item?.productId, p.product_id, p.productId),
+      transaction_type: signed < 0 ? 'OUT' : 'IN',
+      quantity: signed,
+      stock_after: num(item?.newStock, p.stock_after, p.stockAfter, p.afterStock),
+      warehouse_id: str(p.warehouse_id, p.warehouseId, options.warehouseId),
+      branch_id: str(p.branch_id, p.branchId, options.branchId),
+      extra_data: legacyExtra(event, {
+        reference_type: str(p.referenceType, p.reference_type),
+        reference_id: str(p.referenceId, p.reference_id),
+        stock_before: num(item?.previousStock, p.stockBefore, p.stock_before, p.beforeStock),
+        legacy_type: str(p.type),
+      }),
+      created_at: str(p.created_at, p.createdAt, event.created_at),
+      updated_at: str(p.updated_at, p.updatedAt, event.created_at),
+      is_deleted: deleted,
+    }, lines.length > 1 ? `${event.event_id}:${id}` : event.event_id);
+  });
 }
 
 
@@ -428,6 +482,14 @@ function mapLeave(event, options, errors, p, employeeId) {
     start_date: dates[0] || '', end_date: dates[dates.length - 1] || dates[0] || '',
     is_full_day: p.is_full_day === 0 || p.isFullDay === false ? 0 : 1,
     hours: num(p.hours, 8), reason: str(p.reason, p.note), status,
+    approver_id: (() => {
+      const raw = str(p.approver_id, p.approvedBy, p.approved_by);
+      const mapped = raw && options.employeeMap?.[raw] ? String(options.employeeMap[raw]) : raw;
+      // Lich su chu tu duyet nghi cua minh: Core cam self-approval khi
+      // nap snapshot, ghi nguoi duyet legacy rieng, giu approvedBy goc.
+      return mapped && mapped !== employeeId ? mapped : (raw ? `legacy_approver_${raw}` : '');
+    })(),
+    approved_at: isoTime(p.approved_at, p.approvedAt),
     extra_data: legacyExtra(event, { legacy_dates: dates, legacy_request_type: str(p.requestType), employee_name: str(p.employee_name, p.employeeName, p.userName), employee_email: str(p.userEmail, p.user_email, p.email) }),
     created_at: isoTime(p.created_at, p.createdAt, event.created_at),
     updated_at: isoTime(p.updated_at, p.updatedAt, p.created_at, p.createdAt, event.created_at),
@@ -596,6 +658,9 @@ export function buildCorePush(outboxEvents, options = {}) {
     push: {
       sync_mode: 'events-v2',
       device_id: options.deviceId || 'legacy-outbox-test',
+      // WEB-581: sau reset epoch tang; thieu restore_epoch Core hieu
+      // epoch 1 va reject RESTORE_EPOCH_STALE toan bo phat sinh moi.
+      ...(Number(options.restoreEpoch) > 0 ? { restore_epoch: Number(options.restoreEpoch) } : {}),
       events,
     },
     errors,
@@ -623,7 +688,7 @@ export function reconcileCoreEvents(coreEvents) {
       cashNet += p.receipt_type === 'RECEIPT' ? num(p.amount) : -num(p.amount);
     } else if (event.entity_type === 'debts_ledger') {
       const type = str(p.transaction_type, p.type).toUpperCase();
-      debtNet += type === 'RECEIVABLE' ? num(p.amount) : -num(p.amount);
+      debtNet += ['RECEIVABLE', 'PAYABLE'].includes(type) ? num(p.amount) : -num(p.amount);
     } else if (event.entity_type === 'inventory_transactions' && event.action !== 'DELETE') {
       stockByProduct[p.product_id] = (stockByProduct[p.product_id] || 0) + num(p.quantity);
       stockAfterByProduct[p.product_id] = num(p.stock_after);

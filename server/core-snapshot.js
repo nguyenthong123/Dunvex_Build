@@ -33,7 +33,7 @@
  * trước T không nạp (skip + đếm skippedDeleted).
  */
 import { createHash } from 'node:crypto';
-import { mapOutboxEvent } from './core-map.js';
+import { mapOutboxEvent, legacyDebtDelta, legacyInventoryDelta } from './core-map.js'; 
 
 export const SNAPSHOT_COLLECTIONS = Object.freeze([
   'customers', 'suppliers', 'products', 'orders', 'purchase_orders',
@@ -157,7 +157,8 @@ export function buildSnapshot(records, options = {}) {
     counts[entity] = (counts[entity] || 0) + 1;
   }
 
-  const sorted = (collection) => [...(records[collection] || [])].sort(byCreatedThenId);
+  const sorted = (collection) => [...(records[collection] || [])]
+    .filter((doc) => !isDeleted(doc)).sort(byCreatedThenId); 
   const itemsOf = (order) => {
     if (Array.isArray(order.items) && order.items.length) return order;
     const items = (records.order_items || [])
@@ -165,87 +166,197 @@ export function buildSnapshot(records, options = {}) {
     return items.length ? { ...order, items } : order;
   };
 
+  // WEB-581: khach vang lai theo dung man cong no app cu
+  // (useDebtCalculations): don/thu co customerId trong hoac chua dang ky
+  // gom theo ten thanh guest_<ten>. Snapshot tao ban ghi khach tuong ung
+  // va remap ref, khong thi Core tu choi thieu khach / no lech entity.
+  const registered = new Map(sorted('customers').map((c) => [String(c.id), c]));
+  const guestByName = new Map();
+  const customerIdOf = (doc) => {
+    const cid = String(doc.customerId || doc.customer_id || '');
+    if (cid && registered.has(cid)) return cid;
+    const name = String(doc.customerName || doc.customer_name || 'Khách vãng lai').trim() || 'Khách vãng lai'; 
+    if (!guestByName.has(name)) {
+      guestByName.set(name, {
+        id: `guest_${name}`, name, ownerId,
+        phone: doc.customerPhone || '', address: doc.deliveryAddress || '',
+        isGuest: true, createdAt: doc.createdAt || doc.created_at || options.cutoffAt || '',
+      });
+    }
+    return guestByName.get(name).id;
+  };
+  const withCustomer = (doc) => ({ ...doc, customerId: customerIdOf(doc) });
+  // Quet truoc de guest catalog nam truoc don/thu/no.
+  for (const doc of sorted('orders')) customerIdOf(doc);
+  for (const doc of sorted('payments')) customerIdOf(doc);
+  for (const doc of sorted('debts')) {
+    if (!registered.has(String(doc.customerId || ''))) customerIdOf(doc);
+  }
+  const legacySuppliers = new Map();
+  const supplierIdOf = (doc) => {
+    const sid = String(doc.supplierId || doc.supplier_id || '');
+    if (sid) return sid;
+    const name = String(doc.supplierName || doc.supplier_name || 'Nhà cung cấp cũ').trim();
+    const id = `legacy_supplier_${name}`;
+    if (!legacySuppliers.has(id)) legacySuppliers.set(id, { id, ownerId, name, createdAt: options.cutoffAt || '' });
+    return id;
+  };
+  for (const doc of sorted('supplier_debts')) supplierIdOf(doc);
   for (const doc of sorted('customers')) pushRecord('customer', doc);
+  for (const guest of guestByName.values()) pushRecord('customer', guest);
+  counts.guestCustomers = guestByName.size;
   for (const doc of sorted('suppliers')) pushRecord('supplier', doc);
+  for (const doc of legacySuppliers.values()) pushRecord('supplier', doc);
+  counts.legacySuppliers = legacySuppliers.size;
   for (const doc of sorted('products')) pushRecord('product', doc);
-  for (const doc of sorted('orders')) pushRecord('order', itemsOf(doc));
-  for (const doc of sorted('purchase_orders')) pushRecord('purchase_order', itemsOf(doc));
-  for (const doc of sorted('payments')) pushRecord('payment', doc);
-
-  // No khach/NCC: ledger rong phai bang remaining tai T.
-  const debtSections = [
-    { collection: 'debts', entity: 'debt', partnerKey: 'customerId', reduceType: 'RECEIPT' },
-    { collection: 'supplier_debts', entity: 'supplier_debt', partnerKey: 'supplierId', reduceType: 'PAYMENT' },
-  ];
-  const remainingByPartner = { customer: new Map(), supplier: new Map() };
-  for (const section of debtSections) {
-    const partnerKind = section.entity === 'debt' ? 'customer' : 'supplier';
-    for (const doc of sorted(section.collection)) {
-      pushRecord(section.entity, doc);
-      const amount = num(doc.amount);
-      const remaining = num(doc.remaining, doc.balanceAfter, doc.balance_after, amount);
-      const partnerId = String(doc[section.partnerKey] || doc[`${partnerKind}_id`] || '');
-      remainingByPartner[partnerKind].set(
-        partnerId, (remainingByPartner[partnerKind].get(partnerId) || 0) + remaining);
-      const diff = amount - remaining;
-      if (diff !== 0) {
-        const adjId = `opening-adj-${doc.id}`;
-        opening.debtAdjustments.push({ id: adjId, forId: String(doc.id), amount: diff });
-        pushRecord(section.entity, {
-          id: adjId,
-          ownerId,
-          [section.partnerKey]: partnerId,
-          orderId: doc.orderId || doc.order_id || doc.purchaseOrderId || '',
-          purchaseOrderId: doc.purchaseOrderId || '',
-          amount: Math.abs(diff),
-          remaining,
-          type: diff > 0 ? section.reduceType : 'RECEIVABLE',
-          note: `Snapshot moc cat: dieu chinh no ${doc.id} ve remaining tai T`,
-          createdAt: doc.createdAt || doc.created_at || options.cutoffAt || '',
-        });
+  // WEB-581: don/log cu tham chieu SP da xoa khoi danh muc (48 SP trong
+  // don Thach Cao). Tao ban ghi SP legacy tu ten tren dong don/log de
+  // Core khong tu choi thieu ref; ton dich 0, gia lay tu dong don neu co.
+  const knownProducts = new Set(sorted('products').map((d) => String(d.id)));
+  const legacyProducts = new Map();
+  const noteProduct = (pid, name, sku, unit, price) => {
+    const id = String(pid || '');
+    if (!id || knownProducts.has(id) || legacyProducts.has(id)) return;
+    legacyProducts.set(id, {
+      id, ownerId, name: String(name || 'Sản phẩm cũ đã xoá'),
+      sku: String(sku || ''), unit: String(unit || ''),
+      stock: 0, priceSell: num(price), legacyMissingProduct: true,
+      createdAt: options.cutoffAt || '',
+    });
+  };
+  for (const coll of ['orders', 'purchase_orders']) {
+    for (const doc of sorted(coll)) {
+      for (const item of itemsOf(doc).items || []) {
+        noteProduct(item.productId || item.product_id, item.name || item.productName,
+          item.sku || item.code, item.unit, item.price || item.unitPrice);
       }
     }
   }
-  // So du danh muc khong co ban ghi no tuong ung -> but toan mo dau.
-  const balanceSections = [
-    { collection: 'customers', entity: 'debt', partnerKey: 'customerId', kind: 'customer',
-      balance: (d) => num(d.currentDebt, d.current_debt, d.debt), reduceType: 'RECEIPT' },
-    { collection: 'suppliers', entity: 'supplier_debt', partnerKey: 'supplierId', kind: 'supplier',
-      balance: (d) => num(d.debtAmount, d.debt_amount, d.currentDebt, d.debt), reduceType: 'PAYMENT' },
+  for (const log of sorted('inventory_logs')) {
+    const lines = Array.isArray(log.items) && log.items.length ? log.items : [log];
+    for (const item of lines) {
+      noteProduct(item.productId || item.product_id, item.name || item.productName || log.productName,
+        item.sku || log.sku, item.unit || log.unit, item.price || log.priceImport);
+    }
+  }
+  for (const doc of legacyProducts.values()) pushRecord('product', doc);
+  counts.legacyProducts = legacyProducts.size;
+  for (const doc of sorted('orders')) pushRecord('order', withCustomer(itemsOf(doc)));
+  for (const doc of sorted('purchase_orders')) pushRecord('purchase_order', itemsOf(doc));
+  for (const doc of sorted('payments')) pushRecord('payment', withCustomer(doc));
+
+  // WEB-581: dich so du theo dung man app cu, khong theo remaining
+  // (ban ghi that khong co remaining) hay totalDebt danh muc:
+  // - khach: don Don chot - phieu thu, theo tung entity dang ky/vang lai
+  //   (useDebtCalculations); khong co don/thu thi totalDebt/debt.
+  // - NCC: PO Hoan thanh - supplier_debts type payment (SupplierDebts).
+  // Ledger lich su nap nguyen (type da chuan hoa o core-map), sau do 1
+  // but toan dieu chinh moc cat/doi tac = dich - ledger rong de so du
+  // Core khop man cu ke ca khach tra thua am va NCC lech ledger.
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const customerTarget = new Map();
+  const customerHasTx = new Set();
+  for (const doc of sorted('orders')) {
+    if (doc.status !== 'Đơn chốt') continue;
+    const cid = customerIdOf(doc);
+    customerTarget.set(cid, (customerTarget.get(cid) || 0) + num(doc.totalAmount, doc.total_amount));
+    customerHasTx.add(cid);
+  }
+  for (const doc of sorted('payments')) {
+    const cid = customerIdOf(doc);
+    customerTarget.set(cid, (customerTarget.get(cid) || 0) - num(doc.amount));
+    customerHasTx.add(cid);
+  }
+  for (const doc of sorted('customers')) {
+    const cid = String(doc.id);
+    if (!customerHasTx.has(cid)) customerTarget.set(cid, num(doc.totalDebt, doc.debt, doc.currentDebt, doc.current_debt));
+    else if (!customerTarget.has(cid)) customerTarget.set(cid, 0);
+  }
+  for (const guest of guestByName.values()) {
+    if (!customerTarget.has(guest.id)) customerTarget.set(guest.id, 0);
+  }
+  const supplierIds = new Set(sorted('suppliers').map((d) => String(d.id)));
+  const supplierTarget = new Map([...supplierIds, ...legacySuppliers.keys()].map((id) => [id, 0]));
+  for (const doc of sorted('purchase_orders')) {
+    const sid = String(doc.supplierId || doc.supplier_id || '');
+    if (doc.status === 'Hoàn thành' && supplierTarget.has(sid)) {
+      supplierTarget.set(sid, supplierTarget.get(sid) + num(doc.totalAmount, doc.total_amount));
+    }
+  }
+  for (const doc of sorted('supplier_debts')) {
+    const sid = String(doc.supplierId || doc.supplier_id || '');
+    if (doc.type === 'payment' && supplierTarget.has(sid)) {
+      supplierTarget.set(sid, supplierTarget.get(sid) - num(doc.amount));
+    }
+  }
+  const knownOrders = new Set([...sorted('orders'), ...sorted('purchase_orders')].map((d) => String(d.id)));
+  const clearUnknownOrder = (doc) => {
+    const oid = String(doc.orderId || doc.order_id || '');
+    return oid && !knownOrders.has(oid) ? { ...doc, orderId: '', legacyOrderId: oid } : doc;
+  };
+  const debtSections = [
+    { collection: 'debts', entity: 'debt', kind: 'customer', target: customerTarget,
+      partnerOf: (doc) => customerIdOf(doc),
+      remap: (doc) => clearUnknownOrder(withCustomer(doc)) },
+    { collection: 'supplier_debts', entity: 'supplier_debt', kind: 'supplier', target: supplierTarget,
+      partnerOf: (doc) => supplierIdOf(doc),
+      remap: (doc) => clearUnknownOrder({ ...doc, supplierId: supplierIdOf(doc) }) },
   ];
-  for (const section of balanceSections) {
+  const targets = { customerNet: 0, customerPositive: 0, supplierNet: 0 };
+  for (const [cid, v] of customerTarget) {
+    targets.customerNet = round2(targets.customerNet + v);
+    if (v > 0) targets.customerPositive = round2(targets.customerPositive + v);
+  }
+  for (const v of supplierTarget.values()) targets.supplierNet = round2(targets.supplierNet + v);
+  for (const section of debtSections) {
+    const ledgerNet = new Map();
+    const customerDebtIds = new Set(sorted('debts').map((d) => String(d.id)));
     for (const doc of sorted(section.collection)) {
-      const balance = section.balance(doc);
-      const covered = remainingByPartner[section.kind].get(String(doc.id)) || 0;
-      const diff = balance - covered;
+      const mappedDoc = section.remap(doc);
+      // WEB-581: id trung giua debts va supplier_debts (TEST_TEST...) cung
+      // vao debts_ledger Core: tien to sup_ cho phia NCC, giu id goc extra.
+      pushRecord(section.entity, section.kind === 'supplier' && customerDebtIds.has(String(doc.id))
+        ? { ...mappedDoc, id: `sup_${doc.id}`, legacyOriginalId: String(doc.id) } : mappedDoc);
+      const partnerId = section.partnerOf(doc);
+      const delta = legacyDebtDelta(doc);
+      if (partnerId && section.target.has(partnerId) && delta !== null) {
+        ledgerNet.set(partnerId, (ledgerNet.get(partnerId) || 0) + delta);
+      }
+    }
+    for (const [partnerId, target] of section.target) {
+      const net = ledgerNet.get(partnerId) || 0;
+      const diff = round2(target - net);
       if (diff === 0) continue;
-      const adjId = `opening-debt-${doc.id}`;
-      opening.debtAdjustments.push({ id: adjId, forId: String(doc.id), amount: diff });
+      const adjId = `opening-debt-${partnerId}`;
+      opening.debtAdjustments.push({
+        id: adjId, partnerId, kind: section.kind,
+        target: round2(target), ledgerNet: round2(net), amount: diff,
+      });
       pushRecord(section.entity, {
         id: adjId,
         ownerId,
-        [section.partnerKey]: String(doc.id),
+        ...(section.kind === 'customer'
+          ? { customerId: partnerId } : { supplierId: partnerId }),
         amount: Math.abs(diff),
-        remaining: balance,
-        type: diff > 0 ? 'RECEIVABLE' : section.reduceType,
-        note: 'Snapshot moc cat: no mo dau khong co ban ghi no cu',
-        createdAt: doc.createdAt || doc.created_at || options.cutoffAt || '',
+        type: diff > 0 ? 'debt_increase' : 'payment',
+        note: 'Snapshot moc cat WEB-581: dieu chinh so du ve man cong no app cu tai T',
+        createdAt: options.cutoffAt || '',
       });
     }
   }
 
   // Ton: opening truoc log that de stock_after chay dung tu dau.
-  const signedQty = (log) => {
-    const raw = num(log.quantity, log.qty);
-    const direction = String(log.direction || log.type || '').toLowerCase();
-    return direction === 'out' || raw < 0 ? -Math.abs(raw) : Math.abs(raw);
-  };
   const loggedByProduct = new Map();
-  for (const log of records.inventory_logs || []) {
-    const pid = String(log.productId || log.product_id || '');
-    loggedByProduct.set(pid, (loggedByProduct.get(pid) || 0) + signedQty(log));
+  for (const log of sorted('inventory_logs')) {
+    const lines = Array.isArray(log.items) && log.items.length && !(log.productId || log.product_id)
+      ? log.items : [null];
+    for (const item of lines) {
+      const pid = String(item?.productId || item?.product_id || log.productId || log.product_id || '');
+      if (!pid) continue;
+      loggedByProduct.set(pid, (loggedByProduct.get(pid) || 0) + legacyInventoryDelta(log, item));
+    }
   }
-  for (const product of sorted('products')) {
+  for (const product of [...sorted('products'), ...legacyProducts.values()]) {
     const stock = num(product.stock, product.currentStock, product.current_stock, product.quantity);
     const logged = loggedByProduct.get(String(product.id)) || 0;
     const diff = stock - logged;
@@ -280,6 +391,7 @@ export function buildSnapshot(records, options = {}) {
     warnings,
     counts,
     opening,
+    targets,
     cutoffSeq: Number(options.cutoffSeq) || 0,
     snapshotId,
     skippedDeleted: records.skippedDeleted || 0,
@@ -294,6 +406,7 @@ export function chunkSnapshotPush(events, options = {}) {
     pushes.push({
       sync_mode: 'events-v2',
       device_id: options.deviceId || 'legacy-snapshot',
+      ...(Number(options.restoreEpoch) > 0 ? { restore_epoch: Number(options.restoreEpoch) } : {}),
       events: events.slice(i, i + batchSize),
     });
   }

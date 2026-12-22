@@ -27,12 +27,12 @@ function records() {
       { id: 'prod-b', ownerId: OWNER, name: 'SP B 575', price: 30000, stock: 5 },
     ],
     orders: [
-      { id: 'ord-1', ownerId: OWNER, orderCode: 'TEST-575-001', customerId: 'cust-a', totalAmount: 100000, paidAmount: 50000 },
-      { id: 'ord-2', ownerId: OWNER, orderCode: 'TEST-575-002', customerId: 'cust-b', totalAmount: 60000, paidAmount: 60000, items: [{ productId: 'prod-b', qty: 2, price: 30000 }] },
+      { id: 'ord-1', ownerId: OWNER, orderCode: 'TEST-575-001', customerId: 'cust-a', customerName: 'Khach A 575', status: 'Đơn chốt', totalAmount: 100000, paidAmount: 50000 },
+      { id: 'ord-2', ownerId: OWNER, orderCode: 'TEST-575-002', customerId: 'cust-b', customerName: 'Khach B 575', status: 'Đơn chốt', totalAmount: 60000, paidAmount: 60000, items: [{ productId: 'prod-b', qty: 2, price: 30000 }] },
     ],
     order_items: [{ id: 'item-1', ownerId: OWNER, orderId: 'ord-1', productId: 'prod-a', qty: 2, price: 50000 }],
     purchase_orders: [
-      { id: 'po-1', ownerId: OWNER, code: 'TEST-575-PO', supplierId: 'sup-575', totalAmount: 200000, paidAmount: 50000, items: [{ productId: 'prod-a', qty: 10, price: 20000 }] },
+      { id: 'po-1', ownerId: OWNER, code: 'TEST-575-PO', supplierId: 'sup-575', status: 'Hoàn thành', totalAmount: 200000, paidAmount: 50000, items: [{ productId: 'prod-a', qty: 10, price: 20000 }] },
     ],
     payments: [
       { id: 'pay-1', ownerId: OWNER, customerId: 'cust-a', orderId: 'ord-1', amount: 40000, method: 'cash' },
@@ -40,7 +40,7 @@ function records() {
       { id: 'pay-3', ownerId: OWNER, customerId: 'cust-b', orderId: 'ord-2', amount: 60000, method: 'cash' },
     ],
     debts: [{ id: 'debt-1', ownerId: OWNER, customerId: 'cust-a', orderId: 'ord-1', amount: 60000, remaining: 50000 }],
-    supplier_debts: [{ id: 'supdebt-1', ownerId: OWNER, supplierId: 'sup-575', purchaseOrderId: 'po-1', amount: 200000, remaining: 150000 }],
+    supplier_debts: [{ id: 'supdebt-1', ownerId: OWNER, supplierId: 'sup-575', purchaseOrderId: 'po-1', type: 'debt_increase', amount: 200000 }, { id: 'supdebt-2', ownerId: OWNER, supplierId: 'sup-575', purchaseOrderId: 'po-1', type: 'payment', amount: 50000 }],
     inventory_logs: [
       { id: 'inv-a-in', ownerId: OWNER, productId: 'prod-a', type: 'in', direction: 'in', qty: 10, stockBefore: 0, stockAfter: 10 },
       { id: 'inv-a-out', ownerId: OWNER, productId: 'prod-a', type: 'out', direction: 'out', qty: 2, stockBefore: 10, stockAfter: 8 },
@@ -70,14 +70,12 @@ test('1 snapshot: thu tu phu thuoc, event_id xac dinh, opening ton/no dung so', 
   assert.ok(openingIdx > -1 && openingIdx < logIdx);
   assert.equal(snap.events[openingIdx].payload.quantity, 7);
   // No: amount 60k remaining 50k -> dao RECEIPT 10k; NCC 200k/150k -> PAYMENT 50k.
-  const adj = snap.events.find((e) => e.entity_id === 'opening-adj-debt-1');
+  const adj = snap.events.find((e) => e.entity_id === 'opening-debt-cust-a');
   assert.equal(adj.payload.transaction_type, 'RECEIPT');
   assert.equal(adj.payload.amount, 10000);
   assert.equal(adj.payload.customer_id, 'cust-a');
-  const supAdj = snap.events.find((e) => e.entity_id === 'opening-adj-supdebt-1');
-  assert.equal(supAdj.payload.transaction_type, 'PAYMENT');
-  assert.equal(supAdj.payload.amount, 50000);
-  assert.equal(supAdj.payload.supplier_id, 'sup-575');
+  assert.equal(snap.events.some((e) => e.entity_id === 'opening-debt-sup-575'), false);
+  assert.deepEqual(snap.targets, { customerNet: 50000, customerPositive: 50000, supplierNet: 150000 });
   // Don 1 lay items tu order_items.
   const ord1 = snap.events.find((e) => e.entity_id === 'ord-1');
   assert.equal(ord1.payload.items[0].product_id, 'prod-a');
@@ -239,4 +237,63 @@ test('7 WEB-580 debt payment am dao thu + ghi no 0 noop', () => {
   assert.equal(neg.payload.transaction_type, 'RECEIVABLE');
   assert.equal(neg.payload.amount, 500000);
   assert.equal(snap.events.some((e) => e.entity_id === 'debt-zero-580'), false);
+});
+
+
+test('8 WEB-581 shape that: dich man cu, vang lai, tra thua, NCC lech ledger, export items', () => {
+  const rec = {
+    customers: [{ id: 'c1', ownerId: OWNER, name: 'Khach 1', totalDebt: 555 }],
+    suppliers: [{ id: 's1', ownerId: OWNER, name: 'NCC 1', totalDebt: 999 }],
+    products: [{ id: 'p1', ownerId: OWNER, name: 'SP 1', stock: 7, priceImport: 10, priceSell: 20 }],
+    orders: [
+      { id: 'o1', ownerId: OWNER, customerId: 'c1', customerName: 'Khach 1', status: 'Đơn chốt', totalAmount: 1000, items: [] },
+      { id: 'o2', ownerId: OWNER, customerId: 'unknown-1', customerName: 'Anh X', status: 'Đơn chốt', totalAmount: 500, items: [] },
+      { id: 'o3', ownerId: OWNER, customerId: 'c1', customerName: 'Khach 1', status: 'Đơn nháp', totalAmount: 999, items: [] },
+    ],
+    purchase_orders: [
+      { id: 'po1', ownerId: OWNER, supplierId: 's1', status: 'Hoàn thành', totalAmount: 2000, items: [] },
+      { id: 'po2', ownerId: OWNER, supplierId: '', supplierName: 'Test NCC', status: 'Đã nhập', totalAmount: 777, items: [] },
+    ],
+    payments: [
+      { id: 'pay1', ownerId: OWNER, customerId: 'c1', customerName: 'Khach 1', amount: 1300, date: '2026-12-20' },
+      { id: 'pay2', ownerId: OWNER, customerId: 'unknown-1', customerName: 'Anh X', amount: 200, date: '2026-12-20' },
+    ],
+    debts: [
+      { id: 'd1', ownerId: OWNER, customerId: 'c1', type: 'debt_increase', amount: 1000 },
+      { id: 'd2', ownerId: OWNER, customerId: 'c1', type: 'payment', amount: 1000 },
+      { id: 'd3', ownerId: OWNER, customerId: 'c1', type: 'adjustment', amount: 100, signedAmount: -100 },
+      { id: 'd4', ownerId: OWNER, customerId: 'unknown-1', customerName: 'Anh X', type: 'payment', amount: 200 },
+    ],
+    supplier_debts: [
+      { id: 'sd1', ownerId: OWNER, supplierId: 's1', type: 'debt_increase', amount: 2500 },
+      { id: 'sd2', ownerId: OWNER, supplierId: 's1', type: 'payment', amount: 500 },
+      { id: 'sd3', ownerId: OWNER, supplierId: 's1', type: 'cancellation', amount: 300 },
+    ],
+    inventory_logs: [
+      { id: 'log1', ownerId: OWNER, type: 'export', items: [{ productId: 'p1', quantity: 2, previousStock: 9, newStock: 7 }] },
+      { id: 'log-del', ownerId: OWNER, type: 'out', productId: 'p1', qty: 5, is_deleted: 1 },
+    ],
+  };
+  const snap = buildSnapshot(rec, OPTS);
+  assert.deepEqual(snap.errors, []);
+  assert.deepEqual(snap.targets, { customerNet: 0, customerPositive: 300, supplierNet: 1500 });
+  assert.equal(snap.counts.guestCustomers, 1);
+  const guest = snap.events.find((e) => e.entity_type === 'customers' && e.entity_id === 'guest_Anh X');
+  assert.ok(guest);
+  const o2 = snap.events.find((e) => e.entity_id === 'o2');
+  assert.equal(o2.payload.customer_id, 'guest_Anh X');
+  const p1 = snap.events.find((e) => e.entity_id === 'p1');
+  assert.equal(p1.payload.cost_price, 10);
+  assert.equal(p1.payload.selling_price, 20);
+  const net = {};
+  for (const e of snap.events.filter((x) => x.entity_type === 'debts_ledger')) {
+    const partner = e.payload.customer_id || e.payload.supplier_id;
+    const sign = ['RECEIVABLE', 'PAYABLE'].includes(e.payload.transaction_type) ? 1 : -1;
+    net[partner] = (net[partner] || 0) + sign * e.payload.amount;
+  }
+  assert.deepEqual(net, { c1: -300, 'guest_Anh X': 300, s1: 1500 });
+  const stock = snap.events.filter((e) => e.entity_type === 'inventory_transactions')
+    .reduce((sum, e) => sum + e.payload.quantity, 0);
+  assert.equal(stock, 7);
+  assert.equal(snap.events.some((e) => e.entity_id === 'log-del'), false);
 });

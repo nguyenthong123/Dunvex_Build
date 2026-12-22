@@ -18,6 +18,13 @@
  * - Endpoint/token phía nhận chỉ lấy từ env
  *   (DUNVEX_OUTBOX_ENDPOINT / DUNVEX_OUTBOX_TOKEN), không hardcode,
  *   không in token vào log/last_error.
+ * - WEB-582 multi-owner: DUNVEX_OUTBOX_OWNER_CONFIG_JSON =
+ *   {ownerId:{token,branchId,warehouseId,restoreEpoch,employeeMap,
+ *   deviceId,endpoint?,bootstrapEndpoint?}}. Có config này thì mỗi owner
+ *   CHỈ dùng token/branch/warehouse/epoch/employeeMap của chính mình;
+ *   owner thiếu entry hoặc JSON hỏng = giữ pending (fail closed), tuyệt
+ *   đối không fallback sang token/branch/epoch chung hay của owner khác.
+ *   Không có config thì giữ nguyên đường legacy một tenant như cũ.
  */
 import { randomUUID } from 'node:crypto';
 import { buildCorePush } from './core-map.js';
@@ -71,8 +78,69 @@ export function shouldCapture(collection, ownerId, env = process.env) {
 
 function parseEmployeeMap(raw) {
   if (!raw) return {};
+  if (typeof raw === 'object') return raw;
   try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' ? parsed : {}; }
   catch { return {}; }
+}
+
+/**
+ * WEB-582: config đẩy theo owner. Trả {present, invalid, byOwner}.
+ * present=false khi env trống (đường legacy một tenant). JSON hỏng hoặc
+ * không phải object -> invalid=true để worker fail closed, không đẩy
+ * bằng token chung sang tenant khác.
+ */
+export function parseOutboxOwnerConfigs(env = process.env, options = {}) {
+  if (options.ownerConfigs && typeof options.ownerConfigs === 'object') {
+    return { present: true, invalid: false, byOwner: options.ownerConfigs };
+  }
+  const raw = String(env.DUNVEX_OUTBOX_OWNER_CONFIG_JSON || '').trim();
+  if (!raw) return { present: false, invalid: false, byOwner: {} };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { present: true, invalid: true, byOwner: {} };
+    }
+    return { present: true, invalid: false, byOwner: parsed };
+  } catch {
+    return { present: true, invalid: true, byOwner: {} };
+  }
+}
+
+/**
+ * Cấu hình đẩy của đúng 1 owner. Có config multi-owner mà owner thiếu
+ * entry -> {error:'owner_config_missing'}; JSON hỏng ->
+ * {error:'owner_config_invalid'}. Khi có entry, token/branch/warehouse/
+ * epoch/employeeMap chỉ lấy từ entry đó (endpoint dùng chung Core nên
+ * được fallback endpoint chung; bootstrap suy từ endpoint của owner).
+ * Không có config multi-owner -> bộ env legacy chung như trước.
+ */
+export function resolveOutboxOwnerConfig(ownerId, env = process.env, options = {}) {
+  const configs = parseOutboxOwnerConfigs(env, options);
+  if (configs.invalid) return { error: 'owner_config_invalid' };
+  if (configs.present) {
+    const entry = configs.byOwner[String(ownerId)];
+    if (!entry || typeof entry !== 'object') return { error: 'owner_config_missing' };
+    return {
+      endpoint: String(entry.endpoint || options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT || ''),
+      bootstrapEndpoint: String(entry.bootstrapEndpoint || entry.bootstrap_endpoint || ''),
+      token: String(entry.token || ''),
+      branchId: String(entry.branchId || entry.branch_id || ''),
+      warehouseId: String(entry.warehouseId || entry.warehouse_id || ''),
+      deviceId: String(entry.deviceId || entry.device_id || 'legacy-outbox'),
+      employeeMap: parseEmployeeMap(entry.employeeMap || entry.employee_map),
+      restoreEpoch: Number(entry.restoreEpoch ?? entry.restore_epoch) || 0,
+    };
+  }
+  return {
+    endpoint: String(options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT || ''),
+    bootstrapEndpoint: String(options.bootstrapEndpoint || env.DUNVEX_OUTBOX_BOOTSTRAP_ENDPOINT || ''),
+    token: String(options.token || env.DUNVEX_OUTBOX_TOKEN || ''),
+    branchId: String(options.branchId || env.DUNVEX_OUTBOX_BRANCH_ID || ''),
+    warehouseId: String(options.warehouseId || env.DUNVEX_OUTBOX_WAREHOUSE_ID || ''),
+    deviceId: String(options.deviceId || env.DUNVEX_OUTBOX_DEVICE_ID || 'legacy-outbox'),
+    employeeMap: options.employeeMap || parseEmployeeMap(env.DUNVEX_OUTBOX_EMPLOYEE_MAP_JSON),
+    restoreEpoch: Number(options.restoreEpoch || env.DUNVEX_OUTBOX_RESTORE_EPOCH) || 0,
+  };
 }
 
 export function ensureOutboxTable(db) {
@@ -212,8 +280,19 @@ function maxAttempts(env = process.env) {
 
 function safeErrorMessage(err, token) {
   let message = String(err?.message || err || 'unknown error');
-  if (token) message = message.split(token).join('[redacted]');
+  for (const secret of Array.isArray(token) ? token : [token]) {
+    if (secret) message = message.split(String(secret)).join('[redacted]');
+  }
   return message.slice(0, 500);
+}
+
+function allOutboxTokens(env, options = {}) {
+  const tokens = [options.token || env.DUNVEX_OUTBOX_TOKEN || ''];
+  const configs = parseOutboxOwnerConfigs(env, options);
+  for (const entry of Object.values(configs.byOwner || {})) {
+    if (entry && typeof entry === 'object' && entry.token) tokens.push(String(entry.token));
+  }
+  return tokens.filter(Boolean);
 }
 
 // WEB-576: update/delete danh muc/don tren Core can base_version (OCC),
@@ -268,9 +347,10 @@ export async function runOutboxOnce(db, options = {}) {
     summary.skipped = 'flag_off';
     return summary;
   }
-  const endpoint = options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT || '';
-  const token = options.token || env.DUNVEX_OUTBOX_TOKEN || '';
-  if (!endpoint) {
+  const ownerConfigs = parseOutboxOwnerConfigs(env, options);
+  const anyEndpoint = options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT
+    || Object.values(ownerConfigs.byOwner || {}).some((entry) => entry?.endpoint);
+  if (!anyEndpoint && !ownerConfigs.invalid) {
     summary.skipped = 'no_endpoint';
     return summary;
   }
@@ -294,6 +374,16 @@ export async function runOutboxOnce(db, options = {}) {
       summary.deferred++;
       continue;
     }
+    // WEB-582: config riêng của owner này; thiếu/hỏng thì giữ pending,
+    // không đẩy bằng token/branch/epoch của tenant khác.
+    const ownerCfg = resolveOutboxOwnerConfig(ownerId, env, options);
+    if (ownerCfg.error || !ownerCfg.endpoint) {
+      summary.owners[ownerId].reason = ownerCfg.error || 'owner_no_endpoint';
+      summary.deferred++;
+      continue;
+    }
+    const endpoint = ownerCfg.endpoint;
+    const token = ownerCfg.token;
     for (let sentForOwner = 0; sentForOwner < limitPerOwner; sentForOwner++) {
       const row = db.prepare(`
         SELECT * FROM "${OUTBOX_TABLE}"
@@ -338,7 +428,14 @@ export async function runOutboxOnce(db, options = {}) {
           ? Number(event.payload._core_base_version) : undefined;
         if (baseVersion === undefined) {
           baseVersion = await fetchCoreBaseVersion(event, {
-            endpoint, token, fetchImpl, env, options,
+            endpoint, token, fetchImpl, env,
+            options: {
+              ...options,
+              bootstrapEndpoint: ownerCfg.bootstrapEndpoint
+                || (ownerConfigs.present
+                  ? String(endpoint).replace(/\/sync\/push$/, '/sync/bootstrap')
+                  : undefined),
+            },
           });
           if (baseVersion !== undefined) {
             event.payload = { ...event.payload, _core_base_version: baseVersion };
@@ -346,11 +443,11 @@ export async function runOutboxOnce(db, options = {}) {
           }
         }
         const mapped = buildCorePush([event], {
-          branchId: options.branchId || env.DUNVEX_OUTBOX_BRANCH_ID || '',
-          warehouseId: options.warehouseId || env.DUNVEX_OUTBOX_WAREHOUSE_ID || '',
-          deviceId: options.deviceId || env.DUNVEX_OUTBOX_DEVICE_ID || 'legacy-outbox',
-          employeeMap: options.employeeMap || parseEmployeeMap(env.DUNVEX_OUTBOX_EMPLOYEE_MAP_JSON),
-          restoreEpoch: options.restoreEpoch || Number(env.DUNVEX_OUTBOX_RESTORE_EPOCH) || 0,
+          branchId: ownerCfg.branchId,
+          warehouseId: ownerCfg.warehouseId,
+          deviceId: ownerCfg.deviceId,
+          employeeMap: ownerCfg.employeeMap,
+          restoreEpoch: ownerCfg.restoreEpoch,
           ...(baseVersion === undefined ? {} : { baseVersions: { [event.entity_id]: baseVersion } }),
         });
         if (!mapped.errors.length && !mapped.push.events.length) {
@@ -484,7 +581,10 @@ let workerRunning = false;
 export function startOutboxWorker(db, options = {}) {
   const env = options.env || process.env;
   if (!isOutboxEnabled(env)) return null;
-  if (!(options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT)) return null;
+  const configs = parseOutboxOwnerConfigs(env, options);
+  const hasEndpoint = options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT
+    || Object.values(configs.byOwner || {}).some((entry) => entry?.endpoint);
+  if (!hasEndpoint && !configs.invalid) return null;
   if (workerTimer) return () => stopOutboxWorker();
   const intervalMs = Math.max(1000, Number(options.intervalMs) || Number(env.DUNVEX_OUTBOX_INTERVAL_MS) || 15000);
   const tick = async () => {
@@ -493,7 +593,7 @@ export function startOutboxWorker(db, options = {}) {
     try {
       await runOutboxOnce(db, options);
     } catch (err) {
-      console.warn('[Outbox] worker tick failed:', safeErrorMessage(err, env.DUNVEX_OUTBOX_TOKEN || ''));
+      console.warn('[Outbox] worker tick failed:', safeErrorMessage(err, allOutboxTokens(env, options)));
     } finally {
       workerRunning = false;
     }

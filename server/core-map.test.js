@@ -315,7 +315,31 @@ test('8 worker core mode tenant test: day events-v2, rejected giu pending, owner
     assert.equal(summary2.sent, 0);
     assert.equal(summary2.failed, 1);
     assert.equal(database.countOutboxEvents({ ownerId: OWNER, status: 'pending' }), 1);
-    evidence(8, { sent: summary.sent, syncMode: bodies[0].sync_mode, rejectedKeptPending: 1, otherOwnerSkipped: true });
+    // WEB-575: Core that tra rejected_events kem HTTP 403, worker phai
+    // giu pending va last_error chua error_code + message cua Core.
+    const reject403Fetch = async () => ({
+      ok: false, status: 403,
+      text: async () => JSON.stringify({
+        success: false, code: 'MISSING_DEPENDENCY',
+        rejected_events: [{
+          event_id: pending[0].event_id, status: 'REJECTED',
+          error_code: 'MISSING_DEPENDENCY', message: 'Thieu chi nhanh phieu tien.',
+        }],
+      }),
+    });
+    const summary3 = await database.runOutboxOnce({
+      endpoint: 'https://core-test.invalid/api/v1/app/sync/push',
+      coreMode: true, branchId: OPTS.branchId, warehouseId: OPTS.warehouseId,
+      fetchImpl: reject403Fetch, now: () => Date.now() + 60000,
+    });
+    assert.equal(summary3.sent, 0);
+    assert.equal(summary3.failed, 1);
+    const stillPending = database.listOutboxEvents(OWNER).filter((e) => e.status === 'pending');
+    assert.equal(stillPending.length, 1);
+    assert.equal(stillPending[0].attempts, 2);
+    assert.match(stillPending[0].last_error, /core rejected: MISSING_DEPENDENCY/);
+    assert.match(stillPending[0].last_error, /Thieu chi nhanh/);
+    evidence(8, { sent: summary.sent, syncMode: bodies[0].sync_mode, rejectedKeptPending: 1, rejected403LastError: stillPending[0].last_error, otherOwnerSkipped: true });
   } finally {
     database.close();
     fs.rmSync(dir, { recursive: true, force: true });

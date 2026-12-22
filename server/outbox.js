@@ -334,6 +334,18 @@ export async function runOutboxOnce(db, options = {}) {
         if (text) {
           try { ackBody = JSON.parse(text); } catch { ackBody = null; }
         }
+        // WEB-575: Core tra rejected_events kem HTTP 403/409 (khong phai
+        // 200), nen phai doc rejected truoc khi nem loi HTTP chung de
+        // last_error giu dung error_code + message cua Core.
+        const rejected = Array.isArray(ackBody?.rejected_events)
+          ? ackBody.rejected_events
+          : (Array.isArray(ackBody?.data?.rejected_events) ? ackBody.data.rejected_events : []);
+        const mine = rejected.find((item) => item?.event_id === event.event_id);
+        if (mine) {
+          const code = String(mine.error_code || mine.reason || mine.code || 'REJECTED');
+          const message = String(mine.message || mine.guidance || '');
+          throw new Error(`core rejected: ${code}${message ? ` ${message}` : ''}`.slice(0, 500));
+        }
         const duplicateAck = response.status === 409 && ackBody?.duplicate === true;
         if (!response.ok && !duplicateAck) {
           throw new Error(`receiver HTTP ${response.status}`);
@@ -343,11 +355,6 @@ export async function runOutboxOnce(db, options = {}) {
         }
         if (ackBody?.event_id && ackBody.event_id !== event.event_id) {
           throw new Error('receiver ack event_id mismatch');
-        }
-        const rejected = Array.isArray(ackBody?.rejected_events) ? ackBody.rejected_events : [];
-        const mine = rejected.find((item) => item?.event_id === event.event_id);
-        if (mine) {
-          throw new Error(`core rejected: ${String(mine.reason || mine.code || 'rejected').slice(0, 200)}`);
         }
       } catch (err) {
         const attempts = Number(row.attempts || 0) + 1;

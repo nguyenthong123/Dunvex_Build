@@ -227,3 +227,16 @@ test('6 WEB-580 cham cong/nghi/giao: map nhan vien chac, dedupe event_id, thieu 
   assert.ok(unmapped.errors.some((e) => e.includes('chua map nhan vien')));
   evidence(6, { events: snap.events.length, ids: snap.events.map((e) => e.entity_id) });
 });
+
+test('7 WEB-580 debt payment am dao thu + ghi no 0 noop', () => {
+  const rec = { debts: [
+    { id: 'debt-neg-580', ownerId: OWNER, customerId: 'cust-a', type: 'payment', amount: -500000, createdAt: '2026-12-20T00:00:00Z' },
+    { id: 'debt-zero-580', ownerId: OWNER, customerId: 'cust-a', type: 'debt_increase', amount: 0, createdAt: '2026-12-20T00:00:00Z' },
+  ] };
+  const snap = buildSnapshot(rec, OPTS);
+  assert.deepEqual(snap.errors, []);
+  const neg = snap.events.find((e) => e.entity_id === 'debt-neg-580');
+  assert.equal(neg.payload.transaction_type, 'RECEIVABLE');
+  assert.equal(neg.payload.amount, 500000);
+  assert.equal(snap.events.some((e) => e.entity_id === 'debt-zero-580'), false);
+});

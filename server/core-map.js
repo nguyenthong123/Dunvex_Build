@@ -300,15 +300,17 @@ function mapDebt(event, options, errors, supplier) {
     ? num(src.remaining, src.balanceAfter, src.balance_after)
     : (hasNum(src?.amount) ? num(src.amount) : null));
   if (event.op === 'create') {
-    const amount = num(p.amount);
-    if (!(amount > 0)) {
-      errors.push(`${event.entity}:${event.entity_id} amount phai > 0`);
-      return [];
-    }
+    const rawAmount = num(p.amount);
+    if (rawAmount === 0) return []; // ghi no 0d app cu: noop, khong loi
+    // WEB-580: payment am o app cu la dao thu (huy mot but toan thu truoc),
+    // ghi lai thanh tang no dung so tien; NCC thi tang no phai tra.
+    const amount = Math.abs(rawAmount);
+    const rawType = str(p.transaction_type, p.type, 'RECEIVABLE').toUpperCase();
+    const txType = rawAmount < 0 ? (supplier ? 'PAYABLE' : 'RECEIVABLE') : rawType;
     return [coreEvent(event, 'debts_ledger', event.entity_id, 'UPSERT', {
       id: String(event.entity_id),
       transaction_code: str(p.transaction_code, p.code, event.entity_id),
-      transaction_type: str(p.transaction_type, p.type, 'RECEIVABLE').toUpperCase(),
+      transaction_type: txType,
       amount,
       ...commonOf(p),
       balance_after: num(p.balance_after, p.balanceAfter, p.remaining),

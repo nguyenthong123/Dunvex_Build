@@ -229,7 +229,7 @@ router.all('/', async (req, res) => {
   try {
     const authHeader = req.headers.authorization || '';
     const cronSecret = process.env.CRON_SECRET;
-    const nexusToken = process.env.NEXUS_WEBHOOK_TOKEN || 'dunvex-nexus-2026';
+    const nexusToken = process.env.NEXUS_WEBHOOK_TOKEN;
     const queryToken = req.query.token || '';
 
     const cronAuthorized = Boolean(cronSecret) && (authHeader === `Bearer ${cronSecret}` || queryToken === cronSecret);

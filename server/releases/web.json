@@ -1,8 +1,8 @@
 {
   "platform": "web",
   "version": "1.0.1",
-  "buildNumber": 168,
-  "releaseDate": "2026-12-19T02:48:37.149Z",
-  "releaseNotes": "Web release",
+  "buildNumber": 169,
+  "releaseDate": "2026-12-22T08:15:12.691Z",
+  "releaseNotes": "WEB-571 go fallback CRON_SECRET, chot nen chong chay",
   "downloadUrl": "https://dunvex.com"
 }

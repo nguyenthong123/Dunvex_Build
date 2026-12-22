@@ -8,6 +8,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { initSignaling } from './server/signaling.js';
+import { startOutboxWorker } from './server/db.js';
 
 // Load environment variables
 dotenv.config();
@@ -321,6 +322,14 @@ app.use((err, req, res, next) => {
 
 // Initialize Socket.io P2P Signaling Server
 initSignaling(httpServer);
+
+// WEB-572: worker day outbox lien thong. Mac dinh flag TAT / thieu endpoint
+// env thi startOutboxWorker tra null, khong interval, khong day gi.
+try {
+  startOutboxWorker();
+} catch (err) {
+  console.warn('[Outbox] Khong khoi dong duoc worker:', err.message);
+}
 
 // Start server
 httpServer.listen(PORT, '0.0.0.0', () => {

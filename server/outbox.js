@@ -1,0 +1,370 @@
+/**
+ * WEB-572 — Outbox / change-log liên thông lớp 2 (lát đầu, app cũ).
+ *
+ * Ghi sự kiện thay đổi cùng transaction SQLite với dữ liệu nghiệp vụ tại
+ * điểm bắt chung server/db.js (create/update/remove). Worker đẩy nền theo
+ * thứ tự seq từng owner, chỉ sent khi phía nhận ack, gửi lại cùng event_id
+ * (idempotent phía nhận), lỗi thì giữ pending + backoff, seq sau không vượt
+ * seq trước đang lỗi (worker luôn lấy seq pending nhỏ nhất của owner và
+ * dừng owner đó khi seq đầu lỗi hoặc chưa tới giờ thử lại).
+ *
+ * An toàn mặc định:
+ * - Flag DUNVEX_OUTBOX_ENABLED mặc định TẮT (chỉ '1'/'true' mới bật).
+ * - Chỉ owner trong DUNVEX_OUTBOX_OWNER_ALLOWLIST (phẩy ngăn cách) mới sinh
+ *   sự kiện; allowlist rỗng = không owner nào (fail closed).
+ * - Allowlist collection cố định dưới đây. Tuyệt đối không bắt
+ *   users/auth/session/secret/license/settings/system_config hay bất kỳ
+ *   collection nào ngoài allowlist; payload còn bị lọc bỏ field nhạy cảm.
+ * - Endpoint/token phía nhận chỉ lấy từ env
+ *   (DUNVEX_OUTBOX_ENDPOINT / DUNVEX_OUTBOX_TOKEN), không hardcode,
+ *   không in token vào log/last_error.
+ */
+import { randomUUID } from 'node:crypto';
+
+export const OUTBOX_TABLE = '_outbox_events';
+
+// Collection được bắt -> entity gửi sang phía nhận. order_items không phải
+// entity riêng: dòng đơn nằm trong payload của orders (xem db.js gộp
+// order_items ghi cùng transaction vào sự kiện orders).
+export const OUTBOX_COLLECTIONS = Object.freeze({
+  customers: 'customer',
+  suppliers: 'supplier',
+  products: 'product',
+  orders: 'order',
+});
+
+const SENSITIVE_KEY = /(pass(word)?|token|secret|api[_-]?key|auth|session|license|credential|private[_-]?key)/i;
+
+export function isOutboxEnabled(env = process.env) {
+  const raw = String(env.DUNVEX_OUTBOX_ENABLED || '').trim().toLowerCase();
+  return raw === '1' || raw === 'true';
+}
+
+export function outboxOwnerAllowlist(env = process.env) {
+  return String(env.DUNVEX_OUTBOX_OWNER_ALLOWLIST || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+/** Có bắt sự kiện cho collection+owner này không (flag + allowlist). */
+export function shouldCapture(collection, ownerId, env = process.env) {
+  if (!isOutboxEnabled(env)) return false;
+  if (!Object.prototype.hasOwnProperty.call(OUTBOX_COLLECTIONS, collection)) return false;
+  if (!ownerId) return false;
+  return outboxOwnerAllowlist(env).includes(String(ownerId));
+}
+
+export function ensureOutboxTable(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS "${OUTBOX_TABLE}" (
+      event_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      entity TEXT NOT NULL,
+      entity_id TEXT NOT NULL,
+      op TEXT NOT NULL CHECK (op IN ('create', 'update', 'delete')),
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'failed')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at TEXT,
+      last_error TEXT,
+      sent_at TEXT,
+      ack TEXT,
+      UNIQUE (owner_id, seq)
+    )
+  `);
+  db.exec(`CREATE INDEX IF NOT EXISTS "idx_outbox_owner_seq" ON "${OUTBOX_TABLE}"(owner_id, seq)`);
+  db.exec(`CREATE INDEX IF NOT EXISTS "idx_outbox_status" ON "${OUTBOX_TABLE}"(status, owner_id, seq)`);
+}
+
+function outboxTableExists(db) {
+  const row = db.prepare(
+    `SELECT name FROM sqlite_master WHERE type='table' AND name=?`
+  ).get(OUTBOX_TABLE);
+  return Boolean(row);
+}
+
+/** Lọc bỏ field nhạy cảm khỏi payload (đệ quy), không sửa bản gốc. */
+export function sanitizePayload(value) {
+  if (Array.isArray(value)) return value.map((item) => sanitizePayload(item));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (SENSITIVE_KEY.test(key)) continue;
+      out[key] = sanitizePayload(item);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Ghi 1 sự kiện vào outbox. PHẢI gọi trong cùng transaction với lần ghi dữ
+ * liệu (db.js bọc create/update/remove trong runInTransaction khi bắt sự
+ * kiện) để rollback không để lại sự kiện mồ côi và commit không mất sự kiện.
+ * seq = max(seq của owner)+1 trong transaction; UNIQUE(owner_id, seq) chốt.
+ */
+export function recordOutboxEvent(db, { ownerId, entity, entityId, op, payload }) {
+  ensureOutboxTable(db);
+  const row = db.prepare(
+    `SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM "${OUTBOX_TABLE}" WHERE owner_id = ?`
+  ).get(String(ownerId));
+  const seq = Number(row?.maxSeq || 0) + 1;
+  const event = {
+    event_id: randomUUID(),
+    owner_id: String(ownerId),
+    seq,
+    entity,
+    entity_id: String(entityId),
+    op,
+    payload: sanitizePayload(payload ?? {}),
+    created_at: new Date().toISOString(),
+    status: 'pending',
+    attempts: 0,
+    next_retry_at: null,
+    last_error: null,
+    sent_at: null,
+    ack: null,
+  };
+  db.prepare(`
+    INSERT INTO "${OUTBOX_TABLE}"
+      (event_id, owner_id, seq, entity, entity_id, op, payload, created_at, status, attempts)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0)
+  `).run(
+    event.event_id, event.owner_id, event.seq, event.entity, event.entity_id,
+    event.op, JSON.stringify(event.payload), event.created_at
+  );
+  return event;
+}
+
+/** Cập nhật payload của 1 sự kiện pending (gộp dòng đơn ghi sau trong tx). */
+export function updateOutboxPayload(db, eventId, payload) {
+  if (!outboxTableExists(db)) return false;
+  const result = db.prepare(
+    `UPDATE "${OUTBOX_TABLE}" SET payload = ? WHERE event_id = ? AND status = 'pending'`
+  ).run(JSON.stringify(sanitizePayload(payload ?? {})), eventId);
+  return result.changes > 0;
+}
+
+function parseEventRow(row) {
+  if (!row) return null;
+  let payload = {};
+  try { payload = JSON.parse(row.payload); } catch { payload = {}; }
+  let ack = null;
+  if (row.ack) {
+    try { ack = JSON.parse(row.ack); } catch { ack = row.ack; }
+  }
+  return { ...row, payload, ack };
+}
+
+/** Liệt kê sự kiện (theo owner nếu truyền), thứ tự seq tăng dần. */
+export function listOutboxEvents(db, ownerId) {
+  if (!outboxTableExists(db)) return [];
+  const rows = ownerId
+    ? db.prepare(`SELECT * FROM "${OUTBOX_TABLE}" WHERE owner_id = ? ORDER BY seq ASC`).all(String(ownerId))
+    : db.prepare(`SELECT * FROM "${OUTBOX_TABLE}" ORDER BY owner_id ASC, seq ASC`).all();
+  return rows.map(parseEventRow);
+}
+
+export function countOutboxEvents(db, { ownerId, status } = {}) {
+  if (!outboxTableExists(db)) return 0;
+  const conditions = [];
+  const params = [];
+  if (ownerId) { conditions.push('owner_id = ?'); params.push(String(ownerId)); }
+  if (status) { conditions.push('status = ?'); params.push(status); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const row = db.prepare(`SELECT COUNT(*) AS count FROM "${OUTBOX_TABLE}" ${where}`).get(...params);
+  return row?.count || 0;
+}
+
+function backoffMs(attempts, env = process.env) {
+  const base = Math.max(0, Number(env.DUNVEX_OUTBOX_BACKOFF_BASE_MS) || 1000);
+  const cap = Math.max(base, Number(env.DUNVEX_OUTBOX_BACKOFF_MAX_MS) || 300000);
+  return Math.min(cap, base * (2 ** Math.max(0, attempts - 1)));
+}
+
+function maxAttempts(env = process.env) {
+  const value = Number(env.DUNVEX_OUTBOX_MAX_ATTEMPTS);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 20;
+}
+
+function safeErrorMessage(err, token) {
+  let message = String(err?.message || err || 'unknown error');
+  if (token) message = message.split(token).join('[redacted]');
+  return message.slice(0, 500);
+}
+
+/**
+ * Đẩy pending 1 lượt. Cơ chế giữ thứ tự: với từng owner, luôn lấy sự kiện
+ * chưa sent có seq nhỏ nhất; nếu nó failed (hết lượt thử), chưa tới
+ * next_retry_at, hoặc gửi lỗi thì DỪNG owner đó ngay — seq sau không bao
+ * giờ vượt qua. Chỉ đánh dấu sent khi phía nhận ack (2xx; 409 duplicate
+ * cũng là ack). Gửi lại dùng nguyên event_id + header Idempotency-Key để
+ * phía nhận dedupe.
+ *
+ * options: { endpoint, token, fetchImpl, timeoutMs, now, env, limitPerOwner }
+ * endpoint/token mặc định đọc từ env. Flag tắt hoặc thiếu endpoint thì
+ * không đẩy gì (trả skipped) — không chặn bán hàng.
+ */
+export async function runOutboxOnce(db, options = {}) {
+  const env = options.env || process.env;
+  const summary = { sent: 0, failed: 0, deferred: 0, skipped: null, owners: {} };
+  if (!isOutboxEnabled(env) && !options.force) {
+    summary.skipped = 'flag_off';
+    return summary;
+  }
+  const endpoint = options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT || '';
+  const token = options.token || env.DUNVEX_OUTBOX_TOKEN || '';
+  if (!endpoint) {
+    summary.skipped = 'no_endpoint';
+    return summary;
+  }
+  if (!outboxTableExists(db)) return summary;
+
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const timeoutMs = Number(options.timeoutMs) || Number(env.DUNVEX_OUTBOX_TIMEOUT_MS) || 10000;
+  const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
+  const limitPerOwner = Number(options.limitPerOwner) > 0 ? Number(options.limitPerOwner) : 100;
+
+  const owners = db.prepare(
+    `SELECT DISTINCT owner_id FROM "${OUTBOX_TABLE}" WHERE status IN ('pending', 'failed') ORDER BY owner_id ASC`
+  ).all().map((row) => row.owner_id);
+
+  for (const ownerId of owners) {
+    summary.owners[ownerId] = { sent: 0, stoppedAtSeq: null, reason: null };
+    for (let sentForOwner = 0; sentForOwner < limitPerOwner; sentForOwner++) {
+      const row = db.prepare(`
+        SELECT * FROM "${OUTBOX_TABLE}"
+        WHERE owner_id = ? AND status IN ('pending', 'failed')
+        ORDER BY seq ASC LIMIT 1
+      `).get(ownerId);
+      if (!row) break;
+      if (row.status === 'failed') {
+        summary.deferred++;
+        summary.owners[ownerId].stoppedAtSeq = row.seq;
+        summary.owners[ownerId].reason = 'head_failed';
+        break;
+      }
+      if (row.next_retry_at && Date.parse(row.next_retry_at) > nowMs) {
+        summary.deferred++;
+        summary.owners[ownerId].stoppedAtSeq = row.seq;
+        summary.owners[ownerId].reason = 'backoff_wait';
+        break;
+      }
+
+      const event = parseEventRow(row);
+      const body = {
+        event_id: event.event_id,
+        owner_id: event.owner_id,
+        seq: event.seq,
+        entity: event.entity,
+        entity_id: event.entity_id,
+        op: event.op,
+        payload: event.payload,
+        created_at: event.created_at,
+      };
+      let ackBody = null;
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let response;
+        try {
+          response = await fetchImpl(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Idempotency-Key': event.event_id,
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        const text = await response.text().catch(() => '');
+        if (text) {
+          try { ackBody = JSON.parse(text); } catch { ackBody = null; }
+        }
+        const duplicateAck = response.status === 409 && ackBody?.duplicate === true;
+        if (!response.ok && !duplicateAck) {
+          throw new Error(`receiver HTTP ${response.status}`);
+        }
+        if (ackBody && ackBody.ack === false) {
+          throw new Error('receiver did not ack');
+        }
+        if (ackBody?.event_id && ackBody.event_id !== event.event_id) {
+          throw new Error('receiver ack event_id mismatch');
+        }
+      } catch (err) {
+        const attempts = Number(row.attempts || 0) + 1;
+        const exhausted = attempts >= maxAttempts(env);
+        const nextRetryAt = new Date(nowMs + backoffMs(attempts, env)).toISOString();
+        db.prepare(`
+          UPDATE "${OUTBOX_TABLE}"
+          SET attempts = ?, status = ?, next_retry_at = ?, last_error = ?
+          WHERE event_id = ?
+        `).run(
+          attempts,
+          exhausted ? 'failed' : 'pending',
+          exhausted ? null : nextRetryAt,
+          safeErrorMessage(err, token),
+          event.event_id
+        );
+        summary.failed++;
+        summary.owners[ownerId].stoppedAtSeq = row.seq;
+        summary.owners[ownerId].reason = exhausted ? 'head_failed' : 'send_error';
+        break; // giữ thứ tự: seq sau không vượt seq đang lỗi
+      }
+
+      db.prepare(`
+        UPDATE "${OUTBOX_TABLE}"
+        SET status = 'sent', sent_at = ?, ack = ?, last_error = NULL, next_retry_at = NULL
+        WHERE event_id = ?
+      `).run(new Date(nowMs).toISOString(), ackBody ? JSON.stringify(ackBody).slice(0, 1000) : null, event.event_id);
+      summary.sent++;
+      summary.owners[ownerId].sent++;
+    }
+  }
+  return summary;
+}
+
+let workerTimer = null;
+let workerRunning = false;
+
+/**
+ * Worker nền: chỉ chạy khi flag bật + có endpoint env. Lỗi đẩy chỉ ghi vào
+ * outbox (attempts/backoff), không ném ra ngoài, không chặn request bán hàng.
+ * Trả hàm dừng, hoặc null nếu không đủ điều kiện chạy.
+ */
+export function startOutboxWorker(db, options = {}) {
+  const env = options.env || process.env;
+  if (!isOutboxEnabled(env)) return null;
+  if (!(options.endpoint || env.DUNVEX_OUTBOX_ENDPOINT)) return null;
+  if (workerTimer) return () => stopOutboxWorker();
+  const intervalMs = Math.max(1000, Number(options.intervalMs) || Number(env.DUNVEX_OUTBOX_INTERVAL_MS) || 15000);
+  const tick = async () => {
+    if (workerRunning) return;
+    workerRunning = true;
+    try {
+      await runOutboxOnce(db, options);
+    } catch (err) {
+      console.warn('[Outbox] worker tick failed:', safeErrorMessage(err, env.DUNVEX_OUTBOX_TOKEN || ''));
+    } finally {
+      workerRunning = false;
+    }
+  };
+  workerTimer = setInterval(tick, intervalMs);
+  if (typeof workerTimer.unref === 'function') workerTimer.unref();
+  tick();
+  return () => stopOutboxWorker();
+}
+
+export function stopOutboxWorker() {
+  if (workerTimer) {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
+}

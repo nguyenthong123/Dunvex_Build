@@ -11,6 +11,19 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { EventEmitter } from 'events';
+import {
+  OUTBOX_COLLECTIONS,
+  ensureOutboxTable,
+  recordOutboxEvent,
+  updateOutboxPayload,
+  shouldCapture,
+  isOutboxEnabled,
+  listOutboxEvents as listOutboxEventsImpl,
+  countOutboxEvents as countOutboxEventsImpl,
+  runOutboxOnce as runOutboxOnceImpl,
+  startOutboxWorker as startOutboxWorkerImpl,
+  stopOutboxWorker,
+} from './outbox.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -37,6 +50,11 @@ let deletionsTableEnsured = false;
 // tối đa 1 sự kiện cho mỗi (collection, ownerId).
 let txDepth = 0;
 const pendingChanges = new Map();
+// WEB-572: su kien orders da ghi trong transaction hien tai (owner+orderId
+// -> event_id) de order_items ghi sau trong cung transaction duoc gop vao
+// payload don thay vi sinh su kien thua. Snapshot/restore theo transaction
+// giong pendingChanges.
+const txOrderEvents = new Map();
 
 function emitChange(collection, ownerId) {
   const item = { collection, ownerId: ownerId ?? null };
@@ -65,18 +83,104 @@ function flushPendingChanges() {
  */
 function runInTransaction(callback) {
   const snapshot = new Map(pendingChanges);
+  const orderEventSnapshot = new Map(txOrderEvents);
   txDepth++;
   try {
     const result = db.transaction(callback)();
     txDepth--;
-    if (txDepth === 0) flushPendingChanges();
+    if (txDepth === 0) {
+      txOrderEvents.clear();
+      flushPendingChanges();
+    }
     return result;
   } catch (err) {
     txDepth--;
     pendingChanges.clear();
     for (const [key, item] of snapshot) pendingChanges.set(key, item);
+    txOrderEvents.clear();
+    for (const [key, item] of orderEventSnapshot) txOrderEvents.set(key, item);
     throw err;
   }
+}
+
+// --- WEB-572 outbox capture (diem bat chung) ---
+// Chi bat khi flag bat + owner trong allowlist + collection trong allowlist
+// (customers/suppliers/products/orders). Flag tat / owner ngoai allowlist:
+// duong ghi giu nguyen nhu cu, khong sinh su kien, khong day.
+
+function orderItemsFor(orderId, ownerId) {
+  const exists = db.prepare(
+    `SELECT name FROM sqlite_master WHERE type='table' AND name='order_items'`
+  ).get();
+  if (!exists) return [];
+  const rows = db.prepare(`
+    SELECT doc FROM "order_items"
+    WHERE json_extract(doc, '$.orderId') = ? OR json_extract(doc, '$.order_id') = ?
+  `).all(String(orderId), String(orderId));
+  return rows
+    .map((row) => JSON.parse(row.doc))
+    .filter((item) => !item.ownerId || !ownerId || String(item.ownerId) === String(ownerId));
+}
+
+function orderPayload(doc) {
+  const payload = { ...doc };
+  if (!Array.isArray(payload.items) || payload.items.length === 0) {
+    const items = orderItemsFor(doc.id, doc.ownerId);
+    if (items.length > 0) payload.items = items;
+  }
+  return payload;
+}
+
+function captureOutboxEvent(collection, op, doc, previousDoc) {
+  const ownerId = doc?.ownerId || previousDoc?.ownerId || null;
+  if (!shouldCapture(collection, ownerId)) return null;
+  const entityId = doc?.id || previousDoc?.id;
+  if (!entityId) return null;
+  let effectiveOp = op;
+  let payload;
+  if (op === 'delete' || doc?.is_deleted || doc?.deleted) {
+    effectiveOp = 'delete';
+    payload = { id: entityId, ownerId, deleted: true, deletedAt: new Date().toISOString() };
+  } else {
+    payload = collection === 'orders' ? orderPayload(doc) : doc;
+  }
+  const event = recordOutboxEvent(db, {
+    ownerId,
+    entity: OUTBOX_COLLECTIONS[collection],
+    entityId,
+    op: effectiveOp,
+    payload,
+  });
+  if (collection === 'orders') {
+    txOrderEvents.set(`${ownerId}\u0000${entityId}`, event.event_id);
+  }
+  return event;
+}
+
+// order_items khong phai entity rieng: dong don nam trong payload orders.
+// Ghi order_items cung transaction sau orders -> cap nhat payload su kien
+// orders do. Ghi order_items le (khong kem orders trong transaction) ->
+// sinh 1 su kien orders update voi snapshot day du keo theo dong don, de
+// thay doi dong don khong mat im lang. Don da xoa thi tombstone orders da
+// du, khong sinh them.
+function coalesceOrderItem(doc, previousDoc) {
+  const item = doc || previousDoc;
+  const orderId = item?.orderId || item?.order_id;
+  if (!orderId) return;
+  const order = get('orders', orderId);
+  const ownerId = item?.ownerId || previousDoc?.ownerId || order?.ownerId || null;
+  if (!shouldCapture('orders', ownerId)) return;
+  const eventId = txOrderEvents.get(`${ownerId}\u0000${orderId}`);
+  if (eventId) {
+    if (order) updateOutboxPayload(db, eventId, orderPayload(order));
+    return;
+  }
+  if (order) captureOutboxEvent('orders', 'update', order, null);
+}
+
+function captureEligible(collection, ownerId) {
+  if (shouldCapture(collection, ownerId)) return true;
+  return collection === 'order_items' && shouldCapture('orders', ownerId);
 }
 
 // ─── Init ─────────────────────────────────────────────────
@@ -486,6 +590,16 @@ export function get(collection, id) {
 
 /** Create a new document */
 export function create(collection, data, customId) {
+  // WEB-572: ghi du lieu + su kien outbox trong cung transaction.
+  const knownId = customId || data?.id;
+  const ownerId = data?.ownerId || (knownId ? get(collection, knownId)?.ownerId : null);
+  if (captureEligible(collection, ownerId)) {
+    return runInTransaction(() => createInner(collection, data, customId));
+  }
+  return createInner(collection, data, customId);
+}
+
+function createInner(collection, data, customId) {
   ensureTable(collection);
   const tbl = tableName(collection);
 
@@ -499,7 +613,13 @@ export function create(collection, data, customId) {
     updatedAt: now,
   };
 
+  const existedBefore = isOutboxEnabled()
+    && (OUTBOX_COLLECTIONS[collection] || collection === 'order_items')
+    ? get(collection, id)
+    : null;
   db.prepare(`INSERT OR REPLACE INTO "${tbl}" (id, doc) VALUES (?, ?)`).run(id, JSON.stringify(doc));
+  if (collection === 'order_items') coalesceOrderItem(doc, existedBefore);
+  else captureOutboxEvent(collection, existedBefore ? 'update' : 'create', doc, existedBefore);
   // settings dùng id = ownerId theo quy ước, doc có thể không có field ownerId.
   emitChange(collection, doc.ownerId || (collection === 'settings' ? id : null));
   return doc;
@@ -507,10 +627,19 @@ export function create(collection, data, customId) {
 
 /** Update an existing document */
 export function update(collection, id, data) {
+  const ownerId = data?.ownerId || get(collection, id)?.ownerId;
+  if (captureEligible(collection, ownerId)) {
+    return runInTransaction(() => updateInner(collection, id, data));
+  }
+  return updateInner(collection, id, data);
+}
+
+function updateInner(collection, id, data) {
   const tbl = tableName(collection);
   ensureTable(collection);
 
-  const existing = get(collection, id) || {};
+  const existingDoc = get(collection, id);
+  const existing = existingDoc || {};
   const normalized = normalizeDoc(data);
 
   // Handle __inc__ increment markers (Firebase compatibility)
@@ -530,6 +659,8 @@ export function update(collection, id, data) {
   };
 
   db.prepare(`INSERT OR REPLACE INTO "${tbl}" (id, doc) VALUES (?, ?)`).run(id, JSON.stringify(doc));
+  if (collection === 'order_items') coalesceOrderItem(doc, existingDoc);
+  else captureOutboxEvent(collection, existingDoc ? 'update' : 'create', doc, existingDoc);
   emitChange(collection, doc.ownerId || existing.ownerId || (collection === 'settings' ? id : null));
   return doc;
 }
@@ -592,6 +723,14 @@ export function getDeletions(ownerId, sinceTimestamp = 0) {
 
 /** Remove a document by ID */
 export function remove(collection, id) {
+  const ownerId = get(collection, id)?.ownerId;
+  if (captureEligible(collection, ownerId)) {
+    return runInTransaction(() => removeInner(collection, id));
+  }
+  return removeInner(collection, id);
+}
+
+function removeInner(collection, id) {
   const tbl = tableName(collection);
   ensureTable(collection);
 
@@ -602,6 +741,8 @@ export function remove(collection, id) {
   let result = db.prepare(`DELETE FROM "${tbl}" WHERE id = ?`).run(id);
   if (result.changes > 0) {
     recordDeletion(collection, id, ownerId);
+    if (collection === 'order_items') coalesceOrderItem(null, existing);
+    else captureOutboxEvent(collection, 'delete', existing, existing);
     emitChange(collection, ownerId);
     return true;
   }
@@ -610,6 +751,8 @@ export function remove(collection, id) {
   result = db.prepare(`DELETE FROM "${tbl}" WHERE json_extract(doc, '$.id') = ?`).run(id);
   if (result.changes > 0) {
     recordDeletion(collection, id, ownerId);
+    if (collection === 'order_items') coalesceOrderItem(null, existing);
+    else captureOutboxEvent(collection, 'delete', existing || { id, ownerId }, existing);
     emitChange(collection, ownerId);
     return true;
   }
@@ -658,6 +801,27 @@ export function inTransaction() {
 // Aliases for backward compatibility
 export const getById = get;
 export const add = create;
+
+// --- WEB-572 outbox API (worker + kiem chung) ---
+export function listOutboxEvents(ownerId) {
+  return db ? listOutboxEventsImpl(db, ownerId) : [];
+}
+
+export function countOutboxEvents(options = {}) {
+  return db ? countOutboxEventsImpl(db, options) : 0;
+}
+
+export function runOutboxOnce(options = {}) {
+  if (!db) return Promise.resolve({ sent: 0, failed: 0, deferred: 0, skipped: 'no_db', owners: {} });
+  return runOutboxOnceImpl(db, options);
+}
+
+export function startOutboxWorker(options = {}) {
+  if (!db) return null;
+  return startOutboxWorkerImpl(db, options);
+}
+
+export { ensureOutboxTable };
 
 /** Get collection stats */
 export function getStats() {
@@ -722,10 +886,12 @@ export function close() {
     }
     db = null;
     // PERF-01: lần load() sau phải ensure lại table/index trên DB mới.
+    stopOutboxWorker();
     ensuredTables.clear();
     deletionsTableEnsured = false;
     txDepth = 0;
     pendingChanges.clear();
+    txOrderEvents.clear();
     console.log('[DB] Connection closed successfully');
   }
 }

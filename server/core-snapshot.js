@@ -38,6 +38,7 @@ import { mapOutboxEvent } from './core-map.js';
 export const SNAPSHOT_COLLECTIONS = Object.freeze([
   'customers', 'suppliers', 'products', 'orders', 'purchase_orders',
   'payments', 'debts', 'supplier_debts', 'inventory_logs', 'order_items',
+  'attendance_logs', 'checkins', 'leave_requests', 'deliveries',
 ]);
 
 const ENTITY_OF = Object.freeze({
@@ -50,6 +51,10 @@ const ENTITY_OF = Object.freeze({
   debts: 'debt',
   supplier_debts: 'supplier_debt',
   inventory_logs: 'inventory_log',
+  attendance_logs: 'attendance_log',
+  checkins: 'checkin',
+  leave_requests: 'leave_request',
+  deliveries: 'delivery',
 });
 
 function num(...values) {
@@ -261,6 +266,11 @@ export function buildSnapshot(records, options = {}) {
     });
   }
   for (const doc of sorted('inventory_logs')) pushRecord('inventory_log', doc);
+  // WEB-580: cham cong/nghi/giao sau cung (can employeeMap chac).
+  for (const doc of sorted('attendance_logs')) pushRecord('attendance_log', doc);
+  for (const doc of sorted('checkins')) pushRecord('checkin', doc);
+  for (const doc of sorted('leave_requests')) pushRecord('leave_request', doc);
+  for (const doc of sorted('deliveries')) pushRecord('delivery', doc);
 
   const snapshotId = `snap-${createHash('sha256')
     .update(events.map((e) => e.event_id).join('\n')).digest('hex').slice(0, 16)}`;

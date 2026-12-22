@@ -386,6 +386,116 @@ function mapInventory(event, options) {
   })];
 }
 
+
+// WEB-580: cham cong/nghi/giao. Nhan vien app cu (userId/userEmail) phai
+// map chac sang employee_id app moi qua options.employeeMap; khong map
+// duoc thi errors giu pending, tuyet doi khong doan nguoi.
+function mappedEmployeeId(event, options, errors) {
+  const p = event.payload || {};
+  const map = options.employeeMap || {};
+  const keys = [p.userId, p.user_id, p.employeeId, p.employee_id,
+    String(p.userEmail || p.user_email || p.email || '').toLowerCase()];
+  for (const key of keys) {
+    if (key && map[String(key)]) return String(map[String(key)]);
+    if (key && map[String(key).toLowerCase()]) return String(map[String(key).toLowerCase()]);
+  }
+  errors.push(`${event.entity}:${event.entity_id} chua map nhan vien app cu (${keys.filter(Boolean).join('/') || 'thieu userId/email'}) sang employees app moi, giu pending`);
+  return '';
+}
+function isoTime(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === '') continue;
+    if (typeof value === 'number') return new Date(value).toISOString();
+    if (typeof value === 'object' && value.seconds) return new Date(value.seconds * 1000).toISOString();
+    const text = String(value).trim();
+    const parsed = new Date(text);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
+    return text;
+  }
+  return '';
+}
+function mapLeave(event, options, errors, p, employeeId) {
+  const dates = (Array.isArray(p.dates) ? p.dates : [p.start_date || p.startDate || p.date]).filter(Boolean).map(String).sort();
+  const statusRaw = String(p.status || 'pending').toUpperCase();
+  const status = ['APPROVED', 'REJECTED', 'PENDING'].includes(statusRaw) ? statusRaw : 'PENDING';
+  return [coreEvent(event, 'leave_requests', event.entity_id, event.op === 'delete' ? 'DELETE' : 'UPSERT', {
+    id: String(event.entity_id), employee_id: employeeId,
+    employee_name: str(p.employee_name, p.employeeName, p.userName, p.user_name),
+    branch_id: str(p.branch_id, p.branchId, options.branchId),
+    leave_type: str(p.leave_type, p.leaveType, p.requestType === 'late' ? 'LATE' : 'ANNUAL').toUpperCase(),
+    start_date: dates[0] || '', end_date: dates[dates.length - 1] || dates[0] || '',
+    is_full_day: p.is_full_day === 0 || p.isFullDay === false ? 0 : 1,
+    hours: num(p.hours, 8), reason: str(p.reason, p.note), status,
+    extra_data: legacyExtra(event, { legacy_dates: dates, legacy_request_type: str(p.requestType), employee_name: str(p.employee_name, p.employeeName, p.userName), employee_email: str(p.userEmail, p.user_email, p.email) }),
+    created_at: isoTime(p.created_at, p.createdAt, event.created_at),
+    updated_at: isoTime(p.updated_at, p.updatedAt, p.created_at, p.createdAt, event.created_at),
+    is_deleted: event.op === 'delete' ? 1 : 0,
+  })];
+}
+function mapAttendance(event, options, errors) {
+  const p = event.payload || {};
+  if (event.op === 'delete') {
+    return ['_in', '_out'].map((suffix) => coreEvent(event, 'attendances', `${event.entity_id}${suffix}`, 'DELETE',
+      { id: `${event.entity_id}${suffix}`, is_deleted: 1 }, `${event.event_id}${suffix}`))
+      .concat([coreEvent(event, 'leave_requests', event.entity_id, 'DELETE',
+        { id: String(event.entity_id), is_deleted: 1 }, `${event.event_id}:leave`)]);
+  }
+  const employeeId = mappedEmployeeId(event, options, errors);
+  if (!employeeId) return [];
+  if (p.type === 'request' || event.entity === 'leave_request') return mapLeave(event, options, errors, p, employeeId);
+  const base = {
+    employee_id: employeeId,
+    employee_name: str(p.employee_name, p.employeeName, p.userName, p.user_name),
+    branch_id: str(p.branch_id, p.branchId, options.branchId),
+    method: p.type === 'customer' || event.entity === 'checkin' ? 'MARKET_CHECKIN' : 'OFFICE_WEB',
+    status: String(p.status || '').toLowerCase() === 'late' ? 'LATE' : 'ON_TIME',
+    extra_data: legacyExtra(event, { employee_name: str(p.employee_name, p.employeeName, p.userName), employee_email: str(p.userEmail, p.user_email, p.email), legacy_date: str(p.date), customer_id: str(p.customerId, p.customer_id), customer_name: str(p.customerName, p.customer_name), legacy_status: str(p.status) }),
+    is_deleted: 0,
+  };
+  const locIn = p.location || {};
+  const events = [coreEvent(event, 'attendances', `${event.entity_id}_in`, 'UPSERT', {
+    ...base, id: `${event.entity_id}_in`, type: 'CHECK_IN',
+    check_time: isoTime(p.checkInAt, p.clientCheckInAt, p.check_time, p.createdAt, p.created_at, p.date, event.created_at),
+    latitude: num(p.latitude, locIn.lat, locIn.latitude) || null,
+    longitude: num(p.longitude, locIn.lng, locIn.longitude) || null,
+    address: str(p.address, locIn.address),
+    created_at: isoTime(p.createdAt, p.created_at, event.created_at),
+    updated_at: isoTime(p.updatedAt, p.updated_at, p.createdAt, p.created_at, event.created_at),
+  }, `${event.event_id}:in`)];
+  const outAt = isoTime(p.checkOutAt, p.clientCheckOutAt);
+  if (outAt) {
+    const locOut = p.checkOutLocation || {};
+    events.push(coreEvent(event, 'attendances', `${event.entity_id}_out`, 'UPSERT', {
+      ...base, id: `${event.entity_id}_out`, type: 'CHECK_OUT', check_time: outAt,
+      latitude: num(locOut.lat, locOut.latitude) || null,
+      longitude: num(locOut.lng, locOut.longitude) || null,
+      address: str(locOut.address, p.address),
+      created_at: outAt, updated_at: isoTime(p.updatedAt, p.updated_at, outAt),
+    }, `${event.event_id}:out`));
+  }
+  return events;
+}
+function mapDelivery(event, options) {
+  const p = event.payload || {};
+  const deleted = event.op === 'delete';
+  return [coreEvent(event, 'deliveries', event.entity_id, deleted ? 'DELETE' : 'UPSERT', {
+    id: String(event.entity_id), code: str(p.code, event.entity_id),
+    order_id: str(p.order_id, p.orderId), order_code: str(p.order_code, p.orderCode),
+    customer_name: str(p.customer_name, p.customerName),
+    materials_summary: str(p.materials_summary, p.materialsSummary),
+    weight_tons: num(p.weight_tons, p.weightTons),
+    destination_address: str(p.destination_address, p.destinationAddress),
+    vehicle_plate: str(p.vehicle_plate, p.vehiclePlate), vehicle_type: str(p.vehicle_type, p.vehicleType),
+    driver_name: str(p.driver_name, p.driverName), driver_phone: str(p.driver_phone, p.driverPhone),
+    status: str(p.status, 'PENDING_LOADING'), branch_id: str(p.branch_id, p.branchId, options.branchId),
+    warehouse_id: str(p.warehouse_id, p.warehouseId, options.warehouseId),
+    notes: str(p.notes, p.note), extra_data: legacyExtra(event),
+    created_at: isoTime(p.created_at, p.createdAt, event.created_at),
+    updated_at: isoTime(p.updated_at, p.updatedAt, p.createdAt, p.created_at, event.created_at),
+    is_deleted: deleted ? 1 : 0,
+  })];
+}
+
 /** Map 1 su kien outbox app cu -> su kien Core. Khong day mang. */
 export function mapOutboxEvent(event, options = {}) {
   const errors = [];
@@ -417,6 +527,17 @@ export function mapOutboxEvent(event, options = {}) {
       break;
     case 'inventory_log':
       events = mapInventory(event, options);
+      break;
+    case 'attendance_log':
+    case 'checkin':
+    case 'leave_request':
+      events = mapAttendance(event, options, errors);
+      break;
+    case 'delivery':
+      events = mapDelivery(event, options);
+      break;
+    case 'bank_transaction':
+      errors.push('bank_transaction khong co entity sync Core: giu bang export truoc reset + worker cao lai Gmail, khong nap qua snapshot');
       break;
     default:
       errors.push(`entity app cu chua co map Core: ${event.entity}`);

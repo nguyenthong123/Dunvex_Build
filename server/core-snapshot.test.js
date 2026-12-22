@@ -196,3 +196,34 @@ test('5 markOutboxCutoff tren SQLite that: seq<=moc sent, seq sau moc giu pendin
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('6 WEB-580 cham cong/nghi/giao: map nhan vien chac, dedupe event_id, thieu map giu loi', () => {
+  const rec = {
+    attendance_logs: [
+      { id: 'att-580-1', ownerId: OWNER, userId: 'old-user-1', userName: 'NV Mot', userEmail: 'nv1@test.local', date: '2026-12-20', type: 'office', status: 'late', clientCheckInAt: Date.parse('2026-12-20T00:30:00Z'), clientCheckOutAt: Date.parse('2026-12-20T10:00:00Z'), location: { lat: 10.1, lng: 106.2 }, createdAt: '2026-12-20T00:30:00Z' },
+      { id: 'leave-580-1', ownerId: OWNER, userId: 'old-user-1', userName: 'NV Mot', date: '2026-12-18', type: 'request', requestType: 'leave', dates: ['2026-12-25', '2026-12-24'], note: 'Nghi phep', status: 'approved', createdAt: '2026-12-18T01:00:00Z' },
+    ],
+    checkins: [{ id: 'chk-580-1', ownerId: OWNER, userId: 'old-user-2', userName: 'NV Hai', customerId: 'cust-a', customerName: 'Khach A', clientCheckInAt: Date.parse('2026-12-21T02:00:00Z'), createdAt: '2026-12-21T02:00:00Z' }],
+    deliveries: [{ id: 'del-580-1', ownerId: OWNER, code: 'GH-580', orderId: 'ord-1', customerName: 'Khach A', status: 'DELIVERED', createdAt: '2026-12-21T03:00:00Z' }],
+  };
+  const opts = { ...OPTS, employeeMap: { 'old-user-1': 'emp-new-1', 'old-user-2': 'emp-new-2' } };
+  const snap = buildSnapshot(rec, opts);
+  assert.deepEqual(snap.errors, []);
+  const byId = Object.fromEntries(snap.events.map((e) => [e.entity_id, e]));
+  assert.equal(byId['att-580-1_in'].entity_type, 'attendances');
+  assert.equal(byId['att-580-1_in'].payload.type, 'CHECK_IN');
+  assert.equal(byId['att-580-1_in'].payload.employee_id, 'emp-new-1');
+  assert.equal(byId['att-580-1_in'].payload.status, 'LATE');
+  assert.equal(byId['att-580-1_out'].payload.type, 'CHECK_OUT');
+  assert.equal(byId['leave-580-1'].entity_type, 'leave_requests');
+  assert.equal(byId['leave-580-1'].payload.start_date, '2026-12-24');
+  assert.equal(byId['leave-580-1'].payload.end_date, '2026-12-25');
+  assert.equal(byId['leave-580-1'].payload.status, 'APPROVED');
+  assert.equal(byId['chk-580-1_in'].payload.method, 'MARKET_CHECKIN');
+  assert.equal(byId['del-580-1'].entity_type, 'deliveries');
+  const again = buildSnapshot(rec, opts);
+  assert.deepEqual(again.events.map((e) => e.event_id), snap.events.map((e) => e.event_id));
+  const unmapped = buildSnapshot(rec, OPTS);
+  assert.ok(unmapped.errors.some((e) => e.includes('chua map nhan vien')));
+  evidence(6, { events: snap.events.length, ids: snap.events.map((e) => e.entity_id) });
+});

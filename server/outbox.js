@@ -39,6 +39,11 @@ export const OUTBOX_COLLECTIONS = Object.freeze({
   inventory_logs: 'inventory_log',
   purchase_orders: 'purchase_order',
   supplier_debts: 'supplier_debt',
+  // WEB-580: phat sinh sau moc cham cong/nghi/giao (can employeeMap).
+  attendance_logs: 'attendance_log',
+  checkins: 'checkin',
+  leave_requests: 'leave_request',
+  deliveries: 'delivery',
 });
 
 const SENSITIVE_KEY = /(pass(word)?|token|secret|api[_-]?key|auth|session|license|credential|private[_-]?key)/i;
@@ -61,6 +66,13 @@ export function shouldCapture(collection, ownerId, env = process.env) {
   if (!Object.prototype.hasOwnProperty.call(OUTBOX_COLLECTIONS, collection)) return false;
   if (!ownerId) return false;
   return outboxOwnerAllowlist(env).includes(String(ownerId));
+}
+
+
+function parseEmployeeMap(raw) {
+  if (!raw) return {};
+  try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' ? parsed : {}; }
+  catch { return {}; }
 }
 
 export function ensureOutboxTable(db) {
@@ -337,6 +349,7 @@ export async function runOutboxOnce(db, options = {}) {
           branchId: options.branchId || env.DUNVEX_OUTBOX_BRANCH_ID || '',
           warehouseId: options.warehouseId || env.DUNVEX_OUTBOX_WAREHOUSE_ID || '',
           deviceId: options.deviceId || env.DUNVEX_OUTBOX_DEVICE_ID || 'legacy-outbox',
+          employeeMap: options.employeeMap || parseEmployeeMap(env.DUNVEX_OUTBOX_EMPLOYEE_MAP_JSON),
           ...(baseVersion === undefined ? {} : { baseVersions: { [event.entity_id]: baseVersion } }),
         });
         if (!mapped.errors.length && !mapped.push.events.length) {

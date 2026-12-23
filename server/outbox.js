@@ -304,25 +304,61 @@ const CORE_BOOTSTRAP_COLLECTION = {
   customer: 'customers', supplier: 'suppliers', product: 'products',
   order: 'orders', purchase_order: 'orders',
 };
-async function fetchCoreBaseVersion(event, { endpoint, token, fetchImpl, env, options }) {
+
+// WEB-592: endpoint production la .../sync/legacy-push, bootstrap tuong
+// ung la .../sync/legacy-bootstrap. Ban cu chi thay /sync/push nen suy
+// ra chinh endpoint push, fetchCoreBaseVersion bo qua, order update
+// thieu base_version bi Core reject VERSION_REQUIRED, head FIFO failed
+// chan ca hang doi (Nhat Dang 112 pending + 1 failed).
+export function deriveBootstrapEndpoint(endpoint) {
+  const text = String(endpoint || '');
+  if (/\/legacy-push$/.test(text)) return text.replace(/\/legacy-push$/, '/legacy-bootstrap');
+  if (/\/sync\/push$/.test(text)) return text.replace(/\/sync\/push$/, '/sync/bootstrap');
+  return '';
+}
+
+function bootstrapRowVersion(row) {
+  let extra = row?.extra_data;
+  if (typeof extra === 'string') {
+    try { extra = JSON.parse(extra); } catch { extra = null; }
+  }
+  // Orders: server_version o cap row. Customers/suppliers/products:
+  // bootstrap de server_version trong extra_data.
+  const version = row?.version ?? row?.server_version ?? row?.base_version
+    ?? row?._version ?? extra?.server_version ?? extra?.version;
+  return version !== null && version !== undefined && Number.isFinite(Number(version))
+    ? Number(version) : undefined;
+}
+
+async function fetchCoreBaseVersion(event, { endpoint, token, fetchImpl, env, options, cache }) {
   const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
   if (!collection || event.op === 'create') return undefined;
   const bootstrapEndpoint = options.bootstrapEndpoint
     || env.DUNVEX_OUTBOX_BOOTSTRAP_ENDPOINT
-    || String(endpoint).replace(/\/sync\/push$/, '/sync/bootstrap');
+    || deriveBootstrapEndpoint(endpoint);
   if (!bootstrapEndpoint || bootstrapEndpoint === endpoint) return undefined;
+  // Bootstrap tenant lon rat nang (Nhat Dang >20k dong ton): cache 1 ban
+  // trong 1 tick worker theo endpoint+token (token quyet tenant), entity
+  // vua push xong thi bo khoi cache de lan sau lay version tuoi, VERSION
+  // reject thi huy ca cache (xem runOutboxOnce).
+  const cacheKey = `${bootstrapEndpoint}|${token || ''}`;
+  const dirtyKey = `${collection}:${event.entity_id}`;
   try {
-    const response = await fetchImpl(bootstrapEndpoint, {
-      method: 'GET',
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    });
-    if (!response.ok) return undefined;
-    const body = JSON.parse(await response.text());
-    const rows = body?.data?.[collection] || body?.[collection] || [];
+    let entry = cache?.get(cacheKey);
+    if (!entry || entry.dirty.has(dirtyKey)) {
+      const response = await fetchImpl(bootstrapEndpoint, {
+        method: 'GET',
+        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      });
+      if (!response.ok) return undefined;
+      const body = JSON.parse(await response.text());
+      entry = { snapshot: body?.data || body || {}, dirty: new Set() };
+      cache?.set(cacheKey, entry);
+    }
+    const snapshot = entry.snapshot;
+    const rows = snapshot?.[collection] || [];
     const row = Array.isArray(rows) ? rows.find((r) => String(r.id) === String(event.entity_id)) : null;
-    const version = row?.version ?? row?.server_version ?? row?.base_version ?? row?._version;
-    return Number.isFinite(Number(version)) && version !== null && version !== undefined
-      ? Number(version) : undefined;
+    return bootstrapRowVersion(row);
   } catch {
     return undefined;
   }
@@ -360,6 +396,7 @@ export async function runOutboxOnce(db, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || Number(env.DUNVEX_OUTBOX_TIMEOUT_MS) || 10000;
   const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
   const limitPerOwner = Number(options.limitPerOwner) > 0 ? Number(options.limitPerOwner) : 100;
+  const bootstrapCache = new Map(); // WEB-592: 1 bootstrap/owner/tick
 
   const owners = db.prepare(
     `SELECT DISTINCT owner_id FROM "${OUTBOX_TABLE}" WHERE status IN ('pending', 'failed') ORDER BY owner_id ASC`
@@ -428,13 +465,16 @@ export async function runOutboxOnce(db, options = {}) {
           ? Number(event.payload._core_base_version) : undefined;
         if (baseVersion === undefined) {
           baseVersion = await fetchCoreBaseVersion(event, {
-            endpoint, token, fetchImpl, env,
+            endpoint, token, fetchImpl, env, cache: bootstrapCache,
             options: {
               ...options,
+              // WEB-592: multi-owner truoc day bo qua env bootstrap va
+              // suy sai tu legacy-push. Bootstrap dung chung 1 Core,
+              // token cua owner quyet tenant nen fallback env an toan
+              // nhu endpoint chung; khong co env thi suy tu endpoint.
               bootstrapEndpoint: ownerCfg.bootstrapEndpoint
-                || (ownerConfigs.present
-                  ? String(endpoint).replace(/\/sync\/push$/, '/sync/bootstrap')
-                  : undefined),
+                || env.DUNVEX_OUTBOX_BOOTSTRAP_ENDPOINT
+                || (ownerConfigs.present ? deriveBootstrapEndpoint(endpoint) : undefined),
             },
           });
           if (baseVersion !== undefined) {
@@ -538,6 +578,7 @@ export async function runOutboxOnce(db, options = {}) {
           const { _core_base_version, ...rest } = event.payload;
           updateOutboxPayload(db, event.event_id, rest);
         }
+        if (/VERSION/.test(String(err?.message || ''))) bootstrapCache.clear(); // WEB-592
         const attempts = Number(row.attempts || 0) + 1;
         const exhausted = attempts >= maxAttempts(env);
         const nextRetryAt = new Date(nowMs + backoffMs(attempts, env)).toISOString();
@@ -563,6 +604,12 @@ export async function runOutboxOnce(db, options = {}) {
         SET status = 'sent', sent_at = ?, ack = ?, last_error = NULL, next_retry_at = NULL
         WHERE event_id = ?
       `).run(new Date(nowMs).toISOString(), ackBody ? JSON.stringify(ackBody).slice(0, 1000) : null, event.event_id);
+      // WEB-592: version entity vua push da doi tren Core, danh dau dirty
+      // de su kien sau cung entity lay bootstrap tuoi thay vi version cache.
+      for (const entry of bootstrapCache.values()) {
+        const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
+        if (collection) entry.dirty.add(`${collection}:${event.entity_id}`);
+      }
       summary.sent++;
       summary.owners[ownerId].sent++;
     }

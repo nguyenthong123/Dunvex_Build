@@ -462,11 +462,17 @@ function isoTime(...values) {
   for (const value of values) {
     if (value === null || value === undefined || value === '') continue;
     if (typeof value === 'number') return new Date(value).toISOString();
-    if (typeof value === 'object' && value.seconds) return new Date(value.seconds * 1000).toISOString();
+    if (typeof value === 'object') {
+      // WEB-588: checkInAt={} khong duoc thanh "[object Object]" chan
+      // fallback clientCheckInAt/createdAt phia sau.
+      if (value.seconds) return new Date(value.seconds * 1000).toISOString();
+      continue;
+    }
     const text = String(value).trim();
+    if (/^\d{12,}$/.test(text)) return new Date(Number(text)).toISOString();
     const parsed = new Date(text);
     if (!Number.isNaN(parsed.getTime())) return parsed.toISOString();
-    return text;
+    continue;
   }
   return '';
 }

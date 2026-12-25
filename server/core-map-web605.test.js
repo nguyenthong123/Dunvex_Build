@@ -94,3 +94,23 @@ test('WEB-605 guest ten dai: event_id guest khong vuot 128', () => {
   assert.ok(guest.event_id.length <= 128, guest.event_id);
   assert.equal(validateCoreEvent(guest), null);
 });
+
+test('WEB-605 dieu chinh ton giam giu chung cu unit_cost/notes', () => {
+  const { push, errors } = buildCorePush([
+    ev(40, 'inventory_log', 'inv-web605-adj', 'create', {
+      productId: 'prod-605', quantity: 400, type: 'audit',
+      diffType: 'decrease', code: 'WEB605-ADJ', stockAfter: 0,
+      previousStock: 400, unitCost: 10250,
+      referenceType: 'WEB605_STOCK_ADJUSTMENT',
+      referenceId: 'order-605', notes: 'WEB-605 sua ton du 400',
+    }),
+  ], OPTS);
+  assert.deepEqual(errors, []);
+  const inv = push.events.find((e) => e.entity_type === 'inventory_transactions');
+  assert.equal(inv.payload.transaction_type, 'OUT');
+  assert.equal(inv.payload.quantity, -400);
+  assert.equal(inv.payload.stock_after, 0);
+  assert.equal(inv.payload.extra_data.unit_cost, 10250);
+  assert.equal(inv.payload.extra_data.stock_before, 400);
+  assert.match(inv.payload.extra_data.notes, /WEB-605/);
+});

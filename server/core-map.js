@@ -635,8 +635,12 @@ function mapInventory(event, options) {
       extra_data: legacyExtra(event, {
         reference_type: str(p.referenceType, p.reference_type),
         reference_id: str(p.referenceId, p.reference_id),
-        stock_before: num(item?.previousStock, p.stockBefore, p.stock_before, p.beforeStock),
+        stock_before: num(item?.previousStock, p.previousStock, p.stockBefore, p.stock_before, p.beforeStock),
         legacy_type: str(p.type),
+        // WEB-605: giu chung cu dieu chinh ton (gia von/ghi chu/loai)
+        unit_cost: num(item?.unitCost, item?.unit_cost, p.unitCost, p.unit_cost),
+        notes: str(p.notes, p.note),
+        kind: str(p.kind, p.referenceType, p.reference_type), 
       }),
       created_at: str(p.created_at, p.createdAt, event.created_at),
       updated_at: str(p.updated_at, p.updatedAt, event.created_at),

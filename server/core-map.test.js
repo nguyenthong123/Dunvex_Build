@@ -653,3 +653,51 @@ test('13 WEB-603 dao xoa/doi doi tac theo loai goc, idempotent, type la giu pend
   assert.match(noBefore.errors[0], /_before/);
   evidence(13, { delPay: 'RECEIVABLE', delInc: 'RECEIPT', debtNet: payTotals.debtNet });
 });
+
+
+test('WEB-604 don chot guest customerId rong: tao guest + RECEIVABLE idempotent', () => {
+  const event = ev(900, 'order', 'ord-guest-604', 'create', {
+    customerId: '', customerName: '  THANH SY TEST  ', status: 'Đơn chốt',
+    totalAmount: 3010000, paidAmount: 0, items: [],
+  });
+  const a = mapOutboxEvent(event, OPTS);
+  const b = mapOutboxEvent(event, OPTS);
+  assert.deepEqual(a.errors, []);
+  assert.deepEqual(a.events, b.events);
+  assert.deepEqual(a.events.map((e) => e.entity_type), ['customers', 'orders', 'debts_ledger']);
+  assert.equal(a.events[0].entity_id, 'guest_THANH SY TEST');
+  assert.equal(a.events[1].payload.customer_id, 'guest_THANH SY TEST');
+  assert.equal(a.events[2].entity_id, 'guest_debt_ord-guest-604');
+  assert.equal(a.events[2].payload.transaction_type, 'RECEIVABLE');
+  assert.equal(a.events[2].payload.amount, 3010000);
+  assert.equal(a.events[2].payload.customer_id, 'guest_THANH SY TEST');
+});
+
+test('WEB-604 phieu thu guest + sua/xoa don guest bu tru dung mot lan', () => {
+  const pay = mapOutboxEvent(ev(901, 'payment', 'pay-guest-604', 'create', {
+    customerId: null, customerName: 'ANH HUNG TEST', amount: 500000, method: 'cash',
+  }), OPTS);
+  assert.deepEqual(pay.errors, []);
+  assert.deepEqual(pay.events.map((e) => e.entity_type), ['customers', 'cash_entries', 'debts_ledger']);
+  assert.equal(pay.events[1].payload.partner_id, 'guest_ANH HUNG TEST');
+  assert.equal(pay.events[2].entity_id, 'guest_receipt_pay-guest-604');
+  assert.equal(pay.events[2].payload.transaction_type, 'RECEIPT');
+  const upd = mapOutboxEvent(ev(902, 'order', 'ord-guest-604', 'update', {
+    customerId: '', customerName: 'THANH SY TEST', status: 'Đơn chốt', totalAmount: 2500000,
+    _before: { customerId: '', customerName: 'THANH SY TEST', status: 'Đơn chốt', totalAmount: 3010000 },
+  }), OPTS);
+  const adj = upd.events.find((e) => e.entity_type === 'debts_ledger');
+  assert.equal(adj.payload.transaction_type, 'RECEIPT');
+  assert.equal(adj.payload.amount, 510000);
+  const del = mapOutboxEvent(ev(903, 'order', 'ord-guest-604', 'delete', {
+    customerId: '', customerName: 'THANH SY TEST', status: 'Đơn chốt', totalAmount: 2500000,
+  }), OPTS);
+  const rev = del.events.find((e) => e.entity_type === 'debts_ledger');
+  assert.equal(rev.entity_id, 'rev_guest_debt_ord-guest-604');
+  assert.equal(rev.payload.amount, 2500000);
+  const draft = mapOutboxEvent(ev(904, 'order', 'ord-guest-draft', 'create', {
+    customerId: '', customerName: 'KHACH NHAP', status: 'Đơn nháp', totalAmount: 100000,
+  }), OPTS);
+  assert.equal(draft.events.some((e) => e.entity_type === 'debts_ledger'), false);
+  assert.equal(draft.events[1].payload.customer_id, 'guest_KHACH NHAP');
+});

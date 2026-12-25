@@ -70,6 +70,47 @@ function legacyExtra(event, extra = {}) {
   };
 }
 
+// WEB-604: khach vang lai customerId rong + ten snapshot trim map
+// guest_<ten> nhu snapshot/core-snapshot; tao customer guest truoc
+// don/thu/no de Core khong thieu ref va Sổ nợ v2 co entity that.
+function guestOf(src) {
+  if (!src || typeof src !== 'object') return null;
+  const cid = str(src.customer_id, src.customerId, src.partner_id, src.partnerId);
+  if (cid.startsWith('guest_')) return { id: cid, name: cid.slice(6) };
+  if (cid) return null;
+  const name = str(src.customer_name, src.customerName, src.partner_name, src.partnerName);
+  if (!name) return null;
+  return { id: `guest_${name}`, name };
+}
+function guestCustomerEvent(event, guest, src) {
+  return coreEvent(event, 'customers', guest.id, 'UPSERT', {
+    id: guest.id, code: '', name: guest.name,
+    phone: str(src?.customer_phone, src?.customerPhone, src?.phone),
+    address: str(src?.customer_address, src?.customerAddress, src?.address),
+    extra_data: legacyExtra(event, { is_guest: true, guest_name: guest.name }),
+    updated_at: str(src?.updated_at, src?.updatedAt, event.created_at),
+    is_deleted: false,
+  }, `${event.event_id}:guest-customer:${guest.id}`);
+}
+function guestLedgerEvent(event, id, type, amount, guest, orderId, branchId, note, eventId) {
+  return coreEvent(event, 'debts_ledger', id, 'UPSERT', {
+    id, transaction_code: id, transaction_type: type, amount,
+    customer_id: guest.id, supplier_id: '', order_id: orderId || '',
+    branch_id: branchId || '', balance_after: 0, note,
+    extra_data: legacyExtra(event, {
+      legacy_type: type === 'RECEIVABLE' ? 'debt_increase' : 'payment',
+      guest_ledger: true, order_id: orderId || '',
+    }),
+    updated_at: event.created_at,
+  }, eventId);
+}
+function isSnapshotEvent(event) {
+  return String(event?.event_id || '').startsWith('snap|');
+}
+function isConfirmedStatus(status) {
+  return ['Đơn chốt', 'CONFIRMED', 'Hoàn thành', 'COMPLETED'].includes(str(status));
+}
+
 function coreEvent(event, entityType, entityId, action, payload, eventId = event.event_id) {
   return {
     event_id: eventId,
@@ -153,15 +194,21 @@ function mapCatalog(event, options, warnings) {
 
 function mapOrder(event, options, warnings, purchase) {
   const p = event.payload || {};
+  const before = beforeOf(p);
   const deleted = event.op === 'delete';
   const total = num(p.total_amount, p.totalAmount, p.total);
   const paid = num(p.paid_amount, p.paidAmount, p.paid);
   const base = baseVersionOf(event, options, warnings);
-  return [coreEvent(event, 'orders', event.entity_id, deleted ? 'DELETE' : 'UPSERT', withBase({
+  const guest = purchase ? null : guestOf(p);
+  const beforeGuest = purchase ? null : guestOf(before);
+  const branchId = str(p.branch_id, p.branchId, options.branchId);
+  const events = [];
+  if (guest && !deleted && !isSnapshotEvent(event)) events.push(guestCustomerEvent(event, guest, p));
+  events.push(coreEvent(event, 'orders', event.entity_id, deleted ? 'DELETE' : 'UPSERT', withBase({
     id: String(event.entity_id),
     code: str(p.code, p.orderCode, p.order_code),
     order_code: str(p.order_code, p.orderCode, p.code),
-    customer_id: purchase ? '' : str(p.customer_id, p.customerId),
+    customer_id: purchase ? '' : (guest ? guest.id : str(p.customer_id, p.customerId)),
     supplier_id: purchase ? str(p.supplier_id, p.supplierId) : '',
     total_amount: total,
     paid_amount: paid,
@@ -173,10 +220,49 @@ function mapOrder(event, options, warnings, purchase) {
     extra_data: legacyExtra(event, {
       order_type: purchase ? 'PURCHASE' : 'SALE',
       ...(purchase ? { supplier_id: str(p.supplier_id, p.supplierId) } : {}),
+      ...(guest ? { customer_name: guest.name, is_guest: true } : {}),
     }),
     updated_at: str(p.updated_at, p.updatedAt, event.created_at),
     is_deleted: deleted,
-  }, base))];
+  }, base)));
+  // WEB-604: don chot guest khong co debt doc app cu -> sinh RECEIVABLE
+  // id xac dinh guest_debt_<orderId>; sua/xoa/doi khach sinh bu tru
+  // adj/rev cung idempotency, khong nhan doi khi gui lai.
+  if (!purchase && !isSnapshotEvent(event)) {
+    const beforeTotal = num(before?.total_amount, before?.totalAmount, before?.total);
+    const beforeConfirmed = beforeGuest && isConfirmedStatus(before?.status);
+    const afterConfirmed = guest && !deleted && isConfirmedStatus(p.status);
+    if (event.op === 'create' && afterConfirmed && total > 0) {
+      events.push(guestLedgerEvent(event, `guest_debt_${event.entity_id}`,
+        'RECEIVABLE', total, guest, String(event.entity_id), branchId,
+        `Ghi no don guest ${guest.name}`, `${event.event_id}:guest-debt`));
+    } else if (deleted && guest && isConfirmedStatus(p.status) && total > 0) {
+      events.push(guestLedgerEvent(event, `rev_guest_debt_${event.entity_id}`,
+        'RECEIPT', total, guest, String(event.entity_id), branchId,
+        `Dao ghi no don guest ${guest.name} (xoa don)`, `${event.event_id}:guest-debt-rev`));
+    } else if (event.op === 'update') {
+      if (beforeConfirmed && (!afterConfirmed || beforeGuest.id !== guest.id) && beforeTotal > 0) {
+        events.push(guestLedgerEvent(event, `${adjId(event)}_guest_rev`,
+          'RECEIPT', beforeTotal, beforeGuest, String(event.entity_id), branchId,
+          `Dao ghi no don guest ${beforeGuest.name} (sua don)`, `${event.event_id}:guest-debt-rev`));
+      }
+      if (afterConfirmed && (!beforeConfirmed || beforeGuest.id !== guest.id) && total > 0) {
+        events.push(guestLedgerEvent(event, `${adjId(event)}_guest_new`,
+          'RECEIVABLE', total, guest, String(event.entity_id), branchId,
+          `Ghi no don guest ${guest.name} (sua don)`, `${event.event_id}:guest-debt-new`));
+      } else if (afterConfirmed && beforeConfirmed && beforeGuest.id === guest.id) {
+        const diff = total - beforeTotal;
+        if (diff !== 0) {
+          events.push(guestLedgerEvent(event, `${adjId(event)}_guest_debt`,
+            diff > 0 ? 'RECEIVABLE' : 'RECEIPT', Math.abs(diff), guest,
+            String(event.entity_id), branchId,
+            `Dieu chinh ghi no don guest ${guest.name}: ${beforeTotal} -> ${total}`,
+            `${event.event_id}:guest-debt-adj`));
+        }
+      }
+    }
+  }
+  return events;
 }
 
 function beforeOf(p) {
@@ -207,7 +293,7 @@ function mapPayment(event, options, errors) {
     id,
     branch_id: branchId,
     order_id: str(src.order_id, src.orderId),
-    partner_id: str(src.partner_id, src.partnerId, src.customer_id, src.customerId),
+    partner_id: guestOf(src)?.id || str(src.partner_id, src.partnerId, src.customer_id, src.customerId),
     receipt_type: receiptType,
     amount,
     payment_method: str(src.payment_method, src.method, 'CASH').toUpperCase(),
@@ -221,7 +307,16 @@ function mapPayment(event, options, errors) {
       errors.push(`payment:${event.entity_id} amount phai > 0`);
       return [];
     }
-    return [cash(String(event.entity_id), 'RECEIPT', amount, p, str(p.notes, p.note))];
+    const guest = guestOf(p);
+    const events = [];
+    if (guest && !isSnapshotEvent(event)) events.push(guestCustomerEvent(event, guest, p));
+    events.push(cash(String(event.entity_id), 'RECEIPT', amount, p, str(p.notes, p.note)));
+    if (guest && !isSnapshotEvent(event)) {
+      events.push(guestLedgerEvent(event, `guest_receipt_${event.entity_id}`,
+        'RECEIPT', amount, guest, str(p.order_id, p.orderId), branchId,
+        `Thu tien guest ${guest.name}`, `${event.event_id}:guest-receipt`));
+    }
+    return events;
   }
   if (event.op === 'delete') {
     // Cash bat bien: khong DELETE, sinh REFUND bu tru id xac dinh theo
@@ -232,8 +327,16 @@ function mapPayment(event, options, errors) {
       return [];
     }
     const refundId = `rev_${event.entity_id}`;
-    return [cash(refundId, 'REFUND', amount, before || p,
+    const events = [cash(refundId, 'REFUND', amount, before || p,
       `Hoan phieu thu ${event.entity_id} (xoa o app cu)`)];
+    const guest = guestOf(before || p);
+    if (guest) {
+      events.push(guestLedgerEvent(event, `rev_guest_receipt_${event.entity_id}`,
+        'RECEIVABLE', amount, guest, str((before || p).order_id, (before || p).orderId),
+        branchId, `Dao thu tien guest ${guest.name} (xoa phieu thu)`,
+        `${event.event_id}:guest-receipt-rev`));
+    }
+    return events;
   }
   if (event.op === 'update') {
     if (!before || !hasNum(before.amount)) {
@@ -246,8 +349,8 @@ function mapPayment(event, options, errors) {
       errors.push(`payment:${event.entity_id} amount moi/cu khong hop le (${oldAmount} -> ${p.amount})`);
       return [];
     }
-    const oldPartner = str(before.partner_id, before.partnerId, before.customer_id, before.customerId);
-    const newPartner = str(p.partner_id, p.partnerId, p.customer_id, p.customerId);
+    const oldPartner = guestOf(before)?.id || str(before.partner_id, before.partnerId, before.customer_id, before.customerId);
+    const newPartner = guestOf(p)?.id || str(p.partner_id, p.partnerId, p.customer_id, p.customerId);
     const oldOrder = str(before.order_id, before.orderId);
     const newOrder = str(p.order_id, p.orderId);
     const refChanged = (oldPartner && newPartner && oldPartner !== newPartner)
@@ -260,12 +363,28 @@ function mapPayment(event, options, errors) {
         `Dao phieu thu ${event.entity_id} do doi khach/don o app cu`, `${event.event_id}:rev`));
       if (newAmount > 0) events.push(cash(`${id}_new`, 'RECEIPT', newAmount, p,
         `Phieu thu ${event.entity_id} sau doi khach/don o app cu`, `${event.event_id}:new`));
+      const oldGuest = guestOf(before); const newGuest = guestOf(p);
+      if (newGuest) events.unshift(guestCustomerEvent(event, newGuest, p));
+      if (oldGuest && oldAmount > 0) events.push(guestLedgerEvent(event, `${id}_guest_rev`,
+        'RECEIVABLE', oldAmount, oldGuest, oldOrder, branchId,
+        `Dao thu tien guest ${oldGuest.name} (doi khach)`, `${event.event_id}:guest-receipt-rev`));
+      if (newGuest && newAmount > 0) events.push(guestLedgerEvent(event, `${id}_guest_new`,
+        'RECEIPT', newAmount, newGuest, newOrder, branchId,
+        `Thu tien guest ${newGuest.name} (doi khach)`, `${event.event_id}:guest-receipt-new`));
       return events;
     }
     const diff = newAmount - oldAmount;
     if (diff === 0) return []; // chi doi ghi chu/phuong thuc: cash bat bien, noop
-    return [cash(id, diff > 0 ? 'RECEIPT' : 'REFUND', Math.abs(diff), p,
+    const events = [cash(id, diff > 0 ? 'RECEIPT' : 'REFUND', Math.abs(diff), p,
       `Dieu chinh phieu thu ${event.entity_id}: ${oldAmount} -> ${newAmount} o app cu`)];
+    const guest = guestOf(p) || guestOf(before);
+    if (guest) {
+      events.push(guestLedgerEvent(event, `${id}_guest_receipt`,
+        diff > 0 ? 'RECEIPT' : 'RECEIVABLE', Math.abs(diff), guest, newOrder,
+        branchId, `Dieu chinh thu tien guest ${guest.name}: ${oldAmount} -> ${newAmount}`,
+        `${event.event_id}:guest-receipt-adj`));
+    }
+    return events;
   }
   errors.push(`payment:${event.entity_id} op chua ho tro: ${event.op}`);
   return [];
@@ -320,7 +439,7 @@ function mapDebt(event, options, errors, supplier) {
     return delta > 0 ? increaseType : reduceType;
   };
   const commonOf = (src) => ({
-    customer_id: supplier ? '' : str(src.customer_id, src.customerId),
+    customer_id: supplier ? '' : (guestOf(src)?.id || str(src.customer_id, src.customerId)),
     supplier_id: supplier ? str(src.supplier_id, src.supplierId) : '',
     order_id: str(src.order_id, src.orderId, src.purchaseOrderId, src.purchase_order_id),
     branch_id: str(src.branch_id, src.branchId, options.branchId),
@@ -401,7 +520,7 @@ function mapDebt(event, options, errors, supplier) {
     }
     const partnerOf = (src) => (supplier
       ? str(src.supplier_id, src.supplierId)
-      : str(src.customer_id, src.customerId));
+      : (guestOf(src)?.id || str(src.customer_id, src.customerId)));
     const oldPartner = partnerOf(before);
     const newPartner = partnerOf(p);
     const id = adjId(event);
@@ -619,9 +738,14 @@ export function mapOutboxEvent(event, options = {}) {
     case 'payment':
       events = mapPayment(event, options, errors);
       break;
-    case 'debt':
+    case 'debt': {
       events = mapDebt(event, options, errors, false);
+      const guest = guestOf(event.payload) || guestOf(beforeOf(event.payload || {}));
+      if (guest && events.length && event.op !== 'delete' && !isSnapshotEvent(event)) {
+        events = [guestCustomerEvent(event, guest, event.payload), ...events];
+      }
       break;
+    }
     case 'supplier_debt':
       events = mapDebt(event, options, errors, true);
       break;

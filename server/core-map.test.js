@@ -129,7 +129,10 @@ test('4 xoa ban ghi bat bien sinh bu tru id xac dinh, gui lai khong trung', () =
   assert.equal(delPayment.events[0].payload.receipt_type, 'REFUND');
 
   const delDebt = mapOutboxEvent(
-    ev(11, 'debt', 'debt-573', 'delete', { customerId: 'cust-573', amount: 60000 }), OPTS);
+    ev(11, 'debt', 'debt-573', 'delete', {
+      customerId: 'cust-573', type: 'debt_increase', amount: 60000, deleted: true,
+      _before: { customerId: 'cust-573', type: 'debt_increase', amount: 60000, remaining: 60000 },
+    }), OPTS);
   assert.deepEqual(delDebt.errors, []);
   assert.equal(delDebt.events[0].entity_id, 'rev_debt-573');
   assert.equal(delDebt.events[0].payload.transaction_type, 'RECEIPT');
@@ -575,4 +578,78 @@ test('12 WEB-576 worker lay base_version tu bootstrap Core cho update don (OCC)'
     delete process.env.DUNVEX_OUTBOX_ENABLED;
     delete process.env.DUNVEX_OUTBOX_OWNER_ALLOWLIST;
   }
+});
+
+test('13 WEB-603 dao xoa/doi doi tac theo loai goc, idempotent, type la giu pending', () => {
+  // Xoa phieu thu (debt type payment): dao RECEIVABLE, net ve 0.
+  const payDoc = { customerId: 'cust-603', type: 'payment', amount: 4420000 };
+  const delPay = mapOutboxEvent(ev(60, 'debt', 'debt-pay-603', 'delete',
+    { ...payDoc, deleted: true, _before: { ...payDoc } }), OPTS);
+  assert.deepEqual(delPay.errors, []);
+  assert.equal(delPay.events[0].entity_id, 'rev_debt-pay-603');
+  assert.equal(delPay.events[0].payload.transaction_type, 'RECEIVABLE');
+  assert.equal(delPay.events[0].payload.amount, 4420000);
+  const delPayAgain = mapOutboxEvent(ev(60, 'debt', 'debt-pay-603', 'delete',
+    { ...payDoc, deleted: true, _before: { ...payDoc } }), OPTS);
+  assert.deepEqual(delPayAgain.events, delPay.events);
+  const payTotals = reconcileCoreEvents([
+    ...mapOutboxEvent(ev(59, 'debt', 'debt-pay-603', 'create', payDoc), OPTS).events,
+    ...delPay.events,
+  ]);
+  assert.equal(payTotals.debtNet, 0);
+  // Xoa no don (debt_increase, remaining con 45.000): dao RECEIPT 45.000.
+  const incDoc = { customerId: 'cust-603', type: 'debt_increase', amount: 70000, remaining: 45000 };
+  const delInc = mapOutboxEvent(ev(61, 'debt', 'debt-inc-603', 'delete',
+    { ...incDoc, deleted: true, _before: { ...incDoc } }), OPTS);
+  assert.equal(delInc.events[0].payload.transaction_type, 'RECEIPT');
+  assert.equal(delInc.events[0].payload.amount, 45000);
+  // Supplier: xoa payment -> PAYABLE; xoa payable -> PAYMENT.
+  const supPay = { supplierId: 'sup-603', type: 'payment', amount: 100000 };
+  const delSupPay = mapOutboxEvent(ev(62, 'supplier_debt', 'sup-pay-603', 'delete',
+    { ...supPay, deleted: true, _before: { ...supPay } }), OPTS);
+  assert.equal(delSupPay.events[0].payload.transaction_type, 'PAYABLE');
+  assert.equal(delSupPay.events[0].payload.supplier_id, 'sup-603');
+  const supInc = { supplierId: 'sup-603', type: 'payable', amount: 200000, remaining: 100000 };
+  const delSupInc = mapOutboxEvent(ev(63, 'supplier_debt', 'sup-inc-603', 'delete',
+    { ...supInc, deleted: true, _before: { ...supInc } }), OPTS);
+  assert.equal(delSupInc.events[0].payload.transaction_type, 'PAYMENT');
+  assert.equal(delSupInc.events[0].payload.amount, 100000);
+  // Doi khach no don: dao RECEIPT khach cu, ghi RECEIVABLE khach moi.
+  const chgInc = mapOutboxEvent(ev(64, 'debt', 'debt-chg-603', 'update', {
+    customerId: 'cust-new-603', type: 'debt_increase', amount: 60000, remaining: 60000,
+    _before: { customerId: 'cust-603', type: 'debt_increase', amount: 60000, remaining: 60000 },
+  }), OPTS);
+  assert.deepEqual(chgInc.errors, []);
+  assert.equal(chgInc.events[0].payload.transaction_type, 'RECEIPT');
+  assert.equal(chgInc.events[0].payload.customer_id, 'cust-603');
+  assert.equal(chgInc.events[1].payload.transaction_type, 'RECEIVABLE');
+  assert.equal(chgInc.events[1].payload.customer_id, 'cust-new-603');
+  // Doi khach phieu thu: dao RECEIVABLE khach cu, ghi RECEIPT khach moi.
+  const chgPay = mapOutboxEvent(ev(65, 'debt', 'debt-chgpay-603', 'update', {
+    customerId: 'cust-new-603', type: 'payment', amount: 4420000, remaining: 4420000,
+    _before: { customerId: 'cust-603', type: 'payment', amount: 4420000, remaining: 4420000 },
+  }), OPTS);
+  assert.equal(chgPay.events[0].payload.transaction_type, 'RECEIVABLE');
+  assert.equal(chgPay.events[1].payload.transaction_type, 'RECEIPT');
+  assert.equal(chgPay.events[1].payload.customer_id, 'cust-new-603');
+  // Doi NCC: dao PAYMENT NCC cu, ghi PAYABLE NCC moi (khong RECEIVABLE).
+  const chgSup = mapOutboxEvent(ev(66, 'supplier_debt', 'sup-chg-603', 'update', {
+    supplierId: 'sup-new-603', type: 'payable', amount: 200000, remaining: 100000,
+    _before: { supplierId: 'sup-603', type: 'payable', amount: 200000, remaining: 100000 },
+  }), OPTS);
+  assert.equal(chgSup.events[0].payload.transaction_type, 'PAYMENT');
+  assert.equal(chgSup.events[1].payload.transaction_type, 'PAYABLE');
+  assert.equal(chgSup.events[1].payload.supplier_id, 'sup-new-603');
+  // Type la / thieu _before: loi ro, 0 su kien (worker giu pending).
+  const unknown = mapOutboxEvent(ev(67, 'debt', 'debt-x-603', 'delete', {
+    customerId: 'cust-603', type: 'loai_la_603', amount: 1000, deleted: true,
+    _before: { customerId: 'cust-603', type: 'loai_la_603', amount: 1000 },
+  }), OPTS);
+  assert.equal(unknown.events.length, 0);
+  assert.match(unknown.errors[0], /type goc chua ro/);
+  const noBefore = mapOutboxEvent(ev(68, 'debt', 'debt-y-603', 'delete',
+    { customerId: 'cust-603', type: 'payment', amount: 1000, deleted: true }), OPTS);
+  assert.equal(noBefore.events.length, 0);
+  assert.match(noBefore.errors[0], /_before/);
+  evidence(13, { delPay: 'RECEIVABLE', delInc: 'RECEIPT', debtNet: payTotals.debtNet });
 });

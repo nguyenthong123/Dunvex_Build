@@ -304,6 +304,21 @@ function mapDebt(event, options, errors, supplier) {
   const p = event.payload || {};
   const before = beforeOf(p);
   const reduceType = supplier ? 'PAYMENT' : 'RECEIPT';
+  const increaseType = supplier ? 'PAYABLE' : 'RECEIVABLE';
+  // WEB-603: dao theo dau delta goc (_before), khong mac dinh reduceType.
+  // Xoá phieu thu (payment, delta am) phai dao RECEIVABLE/PAYABLE, xoa
+  // no don (debt_increase, delta duong) dao RECEIPT/PAYMENT. Type la
+  // hoac delta 0 khi con remaining: tra null de giu pending.
+  const reversalTypeOf = (src) => {
+    const delta = legacyDebtDelta(src);
+    if (delta === null || delta === 0) return null;
+    return delta > 0 ? reduceType : increaseType;
+  };
+  const originalTypeOf = (src) => {
+    const delta = legacyDebtDelta(src);
+    if (delta === null || delta === 0) return null;
+    return delta > 0 ? increaseType : reduceType;
+  };
   const commonOf = (src) => ({
     customer_id: supplier ? '' : str(src.customer_id, src.customerId),
     supplier_id: supplier ? str(src.supplier_id, src.supplierId) : '',
@@ -354,14 +369,23 @@ function mapDebt(event, options, errors, supplier) {
     })];
   }
   if (event.op === 'delete') {
-    const remaining = remainingOf(before || p);
+    if (!before) {
+      errors.push(`${event.entity}:${event.entity_id} xoa cong no thieu ban ghi cu (_before) de dao theo loai goc, giu pending khong day lech no`);
+      return [];
+    }
+    const remaining = remainingOf(before);
     if (remaining === null || remaining < 0) {
       errors.push(`${event.entity}:${event.entity_id} xoa cong no thieu remaining/amount cu (_before), giu pending khong day lech no`);
       return [];
     }
     if (remaining === 0) return []; // da thu/tra du: ledger rong da 0, noop
+    const reversalType = reversalTypeOf(before);
+    if (!reversalType) {
+      errors.push(`${event.entity}:${event.entity_id} xoa cong no type goc chua ro (${str(before.type, before.transaction_type, before.status) || 'trong'}), giu pending khong day lech no`);
+      return [];
+    }
     const reversalId = `rev_${event.entity_id}`;
-    return [ledger(reversalId, reduceType, remaining, before || p, 0,
+    return [ledger(reversalId, reversalType, remaining, before, 0,
       `Dao cong no ${event.entity_id} (xoa o app cu)`)];
   }
   if (event.op === 'update') {
@@ -382,16 +406,22 @@ function mapDebt(event, options, errors, supplier) {
     const newPartner = partnerOf(p);
     const id = adjId(event);
     if (oldPartner && newPartner && oldPartner !== newPartner) {
+      const reversalType = reversalTypeOf(before);
+      const originalType = originalTypeOf(p);
+      if ((oldRemaining > 0 && !reversalType) || (newRemaining > 0 && !originalType)) {
+        errors.push(`${event.entity}:${event.entity_id} doi doi tac type cong no goc chua ro (${str(before.type, before.transaction_type, before.status) || 'trong'} -> ${str(p.type, p.transaction_type, p.status) || 'trong'}), giu pending khong day lech no`);
+        return [];
+      }
       const events = [];
-      if (oldRemaining > 0) events.push(ledger(`${id}_rev`, reduceType, oldRemaining, before, 0,
+      if (oldRemaining > 0) events.push(ledger(`${id}_rev`, reversalType, oldRemaining, before, 0,
         `Dao cong no ${event.entity_id} do doi doi tac o app cu`, `${event.event_id}:rev`));
-      if (newRemaining > 0) events.push(ledger(`${id}_new`, 'RECEIVABLE', newRemaining, p, newRemaining,
+      if (newRemaining > 0) events.push(ledger(`${id}_new`, originalType, newRemaining, p, newRemaining,
         `Cong no ${event.entity_id} sau doi doi tac o app cu`, `${event.event_id}:new`));
       return events;
     }
     const diff = newRemaining - oldRemaining;
     if (diff === 0) return []; // amount/ghi chu doi, so du khong doi: noop
-    return [ledger(id, diff > 0 ? 'RECEIVABLE' : reduceType, Math.abs(diff), p, newRemaining,
+    return [ledger(id, diff > 0 ? increaseType : reduceType, Math.abs(diff), p, newRemaining,
       `Dieu chinh cong no ${event.entity_id}: remaining ${oldRemaining} -> ${newRemaining} o app cu`)];
   }
   errors.push(`${event.entity}:${event.entity_id} op chua ho tro: ${event.op}`);

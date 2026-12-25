@@ -142,7 +142,13 @@ function mapItems(items) {
   return items.map((item) => {
     const quantity = num(item.quantity, item.qty);
     const unitPrice = num(item.unit_price, item.unitPrice, item.price);
+    // WEB-605: giu buyPrice tung dong + id dong goc; thieu buyPrice
+    // thi khong bia 0 de bao cao phan biet thieu gia von that.
+    const buyPrice = num(item.buyPrice, item.buy_price, item.cost_price);
+    const hasBuy = [item.buyPrice, item.buy_price, item.cost_price]
+      .some((v) => v !== null && v !== undefined && v !== '');
     return {
+      ...(str(item.id) ? { id: str(item.id) } : {}),
       product_id: str(item.product_id, item.productId),
       sku: str(item.sku, item.code),
       name: str(item.name, item.productName),
@@ -150,6 +156,9 @@ function mapItems(items) {
       quantity,
       unit_price: unitPrice,
       total_line: num(item.total_line, item.subtotal, quantity * unitPrice),
+      ...(hasBuy ? { buyPrice, buy_price: buyPrice, cost_price: buyPrice } : {}),
+      ...(item.excludeProfit !== undefined
+        ? { excludeProfit: Boolean(item.excludeProfit) } : {}),
     };
   });
 }
@@ -198,6 +207,41 @@ function mapOrder(event, options, warnings, purchase) {
   const deleted = event.op === 'delete';
   const total = num(p.total_amount, p.totalAmount, p.total);
   const paid = num(p.paid_amount, p.paidAmount, p.paid);
+  // WEB-605: payment_status suy tu paid/total khi payload co paid;
+  // payload khong co paid thi giu status cu, khong reset ve rong.
+  const hasPaid = [p.paid_amount, p.paidAmount, p.paid]
+    .some((v) => v !== null && v !== undefined && v !== '');
+  const paymentStatus = str(p.payment_status, p.paymentStatus) || (hasPaid
+    ? (total > 0 && paid >= total ? 'PAID' : (paid > 0 ? 'PARTIAL' : 'UNPAID'))
+    : '');
+  const hasNumField = (...keys) => keys.some((k) =>
+    p[k] !== null && p[k] !== undefined && p[k] !== '');
+  const costExtra = {};
+  if (hasNumField('totalCost', 'total_cost')) {
+    costExtra.totalCost = num(p.totalCost, p.total_cost);
+    costExtra.total_cost = costExtra.totalCost;
+  }
+  if (hasNumField('totalProfit', 'total_profit')) {
+    costExtra.totalProfit = num(p.totalProfit, p.total_profit);
+    costExtra.total_profit = costExtra.totalProfit;
+  }
+  if (hasNumField('discountValue', 'discount_amount', 'discount')) {
+    costExtra.discountValue = num(p.discountValue, p.discount_amount, p.discount);
+    costExtra.discount_amount = costExtra.discountValue;
+  }
+  if (hasNumField('rebateAmount', 'rebate_amount', 'rebate')) {
+    costExtra.rebateAmount = num(p.rebateAmount, p.rebate_amount, p.rebate);
+    costExtra.rebate_amount = costExtra.rebateAmount;
+  }
+  if (hasNumField('adjustmentValue', 'adjustment_value', 'shipping_fee', 'ship', 'shippingFee')) {
+    costExtra.adjustmentValue = num(
+      p.adjustmentValue, p.adjustment_value, p.shipping_fee, p.ship, p.shippingFee);
+    costExtra.shipping_fee = costExtra.adjustmentValue;
+  }
+  if (hasNumField('subTotal', 'sub_total')) {
+    costExtra.subTotal = num(p.subTotal, p.sub_total);
+  } 
+  if (hasPaid) costExtra.paid_amount = paid;
   const base = baseVersionOf(event, options, warnings);
   const guest = purchase ? null : guestOf(p);
   const beforeGuest = purchase ? null : guestOf(before);
@@ -214,10 +258,11 @@ function mapOrder(event, options, warnings, purchase) {
     paid_amount: paid,
     debt_amount: num(p.debt_amount, p.debtAmount, Math.max(0, total - paid)),
     status: str(p.status),
-    payment_status: str(p.payment_status, p.paymentStatus),
+    payment_status: paymentStatus,
     branch_id: str(p.branch_id, p.branchId, options.branchId),
     items: mapItems(p.items),
     extra_data: legacyExtra(event, {
+      ...costExtra,
       order_type: purchase ? 'PURCHASE' : 'SALE',
       ...(purchase ? { supplier_id: str(p.supplier_id, p.supplierId) } : {}),
       ...(guest ? { customer_name: guest.name, is_guest: true } : {}),

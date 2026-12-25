@@ -76,3 +76,21 @@ test('WEB-605 xoa phieu thu tien mat/chuyen khoan sinh REFUND dung so', () => {
     assert.equal(cash.payload.payment_method, method.toUpperCase());
   }
 });
+
+test('WEB-605 guest ten dai: event_id guest khong vuot 128', () => {
+  const longId = 'order_create_a3bd79c7-5195-4583-b3a7-0541793bd8d3_order_0fd1347b';
+  const payload = {
+    ...orderPayload(1150000), customerId: '',
+    customerName: 'KHACH SAT NHA HANG K JANG NHA CHUNG RUOU DAI',
+  };
+  const event = {
+    ...ev(30, 'order', longId, 'update', payload),
+    event_id: `web605-nhatdang-${longId}`,
+  };
+  const { push, errors } = buildCorePush([event], OPTS);
+  assert.deepEqual(errors, []);
+  const guest = push.events.find((e) => e.entity_type === 'customers');
+  assert.ok(guest);
+  assert.ok(guest.event_id.length <= 128, guest.event_id);
+  assert.equal(validateCoreEvent(guest), null);
+});

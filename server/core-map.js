@@ -83,6 +83,15 @@ function guestOf(src) {
   return { id: `guest_${name}`, name };
 }
 function guestCustomerEvent(event, guest, src) {
+  // WEB-605: Core gioi han event_id 128 ky tu; ten guest dai + id don dai
+  // lam event guest vuot gioi han va chan FIFO. Rut gon xac dinh bang hash
+  // khi can, giu nguyen id cu khi da vua de khong pha idempotent da gui.
+  let guestEventId = `${event.event_id}:guest-customer:${guest.id}`;
+  if (guestEventId.length > 128) {
+    let hash = 5381;
+    for (const ch of guestEventId) hash = ((hash << 5) + hash + ch.codePointAt(0)) >>> 0;
+    guestEventId = `${String(event.event_id).slice(0, 100)}:guest:${hash.toString(16)}`;
+  }
   return coreEvent(event, 'customers', guest.id, 'UPSERT', {
     id: guest.id, code: '', name: guest.name,
     phone: str(src?.customer_phone, src?.customerPhone, src?.phone),
@@ -90,7 +99,7 @@ function guestCustomerEvent(event, guest, src) {
     extra_data: legacyExtra(event, { is_guest: true, guest_name: guest.name }),
     updated_at: str(src?.updated_at, src?.updatedAt, event.created_at),
     is_deleted: false,
-  }, `${event.event_id}:guest-customer:${guest.id}`);
+  }, guestEventId);
 }
 function guestLedgerEvent(event, id, type, amount, guest, orderId, branchId, note, eventId) {
   return coreEvent(event, 'debts_ledger', id, 'UPSERT', {

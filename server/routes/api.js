@@ -26,8 +26,12 @@ import cronSubscriptionExpiry from './cron-subscription-expiry.js';
 import otaUpdate from './ota-update.js';
 import releases, { getReleaseManifest } from './releases.js';
 import licenseRouter from './license.js';
+import { cutoverMiddleware } from '../cutover.js';
 
 const router = express.Router();
+
+// WEB-612: owner da cutover sang v2 thi app cu chi doc (env DUNVEX_CUTOVER_OWNER_IDS).
+router.use(cutoverMiddleware);
 
 router.use('/license', licenseRouter);
 router.use('/ota-update', otaUpdate);

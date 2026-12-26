@@ -314,15 +314,16 @@ function mapOrder(event, options, warnings, purchase, errors = []) {
     const beforeTotal = num(before?.total_amount, before?.totalAmount, before?.total);
     const beforeConfirmed = beforeGuest && isConfirmedStatus(before?.status);
     const afterConfirmed = guest && !deleted && isConfirmedStatus(p.status);
-    if (event.op === 'create' && afterConfirmed && total > 0) {
-      // WEB-622: tao lai don guest sau xoa: guest_debt_<id> cu da ghi
-      // so bat bien + da dao rev_, gui lai cung id bi IMMUTABLE/
-      // RELATED_EVENT_REJECTED chan FIFO. Recreate (co base) dung id
-      // xac dinh theo seq, gui lai cung seq van dedupe dung 1 lan.
-      const guestDebtId = base !== undefined
-        ? `guest_debt_${event.entity_id}_r${event.seq ?? event.event_id}`
-        : `guest_debt_${event.entity_id}`;
-      events.push(guestLedgerEvent(event, guestDebtId,
+    if (event.op === 'create' && afterConfirmed && total > 0 && base === undefined) {
+      // WEB-625: dedupe theo guest_debt_<order_id>. Tao lai don guest
+      // sau xoa la RESTORE (co base): guest_debt_<id> da ghi so bat bien
+      // va xoa don app cu (payload toi thieu {id,deleted}) khong sinh
+      // rev_, nen net no da dung (adj delta da chinh so). Sinh them
+      // guest_debt_<id>_r<seq> nhu WEB-622 la nhan doi no (Nhat Dang
+      // _r4633 +4.811.000, ANH THINH 9.622.000 gap doi); gui lai cung
+      // id voi so tien da sua thi Core IMMUTABLE chan FIFO. Recreate/
+      // replay co base khong sinh guest-debt nua, chi RESTORE don.
+      events.push(guestLedgerEvent(event, `guest_debt_${event.entity_id}`,
         'RECEIVABLE', total, guest, String(event.entity_id), branchId,
         `Ghi no don guest ${guest.name}`, `${event.event_id}:guest-debt`));
     } else if (deleted && guest && isConfirmedStatus(p.status) && total > 0) {

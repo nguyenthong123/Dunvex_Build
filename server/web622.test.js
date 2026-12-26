@@ -126,14 +126,14 @@ test('WEB-622 failed head VERSION_REQUIRED duoc replay sau deploy, khong chan FI
   assert.deepEqual(rows.map((r) => r.status), ['sent', 'sent']);
 });
 
-test('WEB-622 recreate don guest: guest-debt id moi theo seq, khong trung immutable cu', () => {
+test('WEB-625 (sua WEB-622) recreate don guest: dedupe guest_debt_<id>, khong _r<seq> trung', () => {
   const guestPayload = { ...orderPayload, customerId: null, customerName: 'ANH THINH 622' };
   const first = buildCorePush([ev(10, 'order', 'ord-guest-622', 'create', guestPayload)], OPTS);
   const again = buildCorePush([ev(11, 'order', 'ord-guest-622', 'create', guestPayload)],
     { ...OPTS, baseVersions: { 'ord-guest-622': 3 } });
   const ids = (p) => p.events.filter((e) => e.entity_type === 'debts_ledger').map((e) => e.entity_id);
   assert.deepEqual(ids(first.push), ['guest_debt_ord-guest-622']);
-  assert.deepEqual(ids(again.push), ['guest_debt_ord-guest-622_r11']);
+  assert.deepEqual(ids(again.push), []);
   assert.equal(again.push.events.find((e) => e.entity_type === 'orders').action, 'RESTORE');
 });
 

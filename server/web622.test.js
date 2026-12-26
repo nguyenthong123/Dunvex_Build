@@ -169,3 +169,25 @@ test('WEB-622 bootstrap cache qua tick, ack revision lam base tiep khong fetch l
   assert.deepEqual(bases, [5, 6, 7]);
   assert.equal(bootstrapFetches, 1);
 });
+
+test('WEB-622 bootstrap treo thi timeout, khong treo ca tick FIFO', async () => {
+  resetBootstrapCache();
+  const db = makeDb();
+  recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'product',
+    entityId: 'prod-hang-622', op: 'update', payload: { name: 'SP treo 622' } });
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('bootstrap')) {
+      return new Promise((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    }
+    const body = JSON.parse(init.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify(
+      { acked_event_ids: body.events.map((e) => e.event_id) }) };
+  };
+  const started = Date.now();
+  const summary = await runOutboxOnce(db, { env: ENV, fetchImpl, force: true,
+    bootstrapTimeoutMs: 50 });
+  assert.ok(Date.now() - started < 5000, 'tick khong duoc treo theo bootstrap');
+  assert.equal(summary.sent, 1);
+});

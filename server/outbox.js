@@ -365,10 +365,21 @@ async function fetchCoreBaseVersion(event, { endpoint, token, fetchImpl, env, op
   try {
     let entry = cache?.get(cacheKey);
     if (!entry || entry.dirty.has(dirtyKey)) {
-      const response = await fetchImpl(bootstrapEndpoint, {
-        method: 'GET',
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
+      // WEB-622: bootstrap khong timeout tung treo ca tick FIFO (worker
+      // running khong bao gio xong). Timeout thi bo base, day nhu cu:
+      // Core reject VERSION_REQUIRED kem server_version de rebase.
+      const controller = new AbortController();
+      const timeoutMs = Number(options.bootstrapTimeoutMs)
+        || Number(env.DUNVEX_OUTBOX_BOOTSTRAP_TIMEOUT_MS) || 15000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let response;
+      try {
+        response = await fetchImpl(bootstrapEndpoint, {
+          method: 'GET',
+          headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          signal: controller.signal,
+        });
+      } finally { clearTimeout(timer); }
       if (!response.ok) return undefined;
       const body = JSON.parse(await response.text());
       entry = { snapshot: body?.data || body || {}, dirty: new Set() };

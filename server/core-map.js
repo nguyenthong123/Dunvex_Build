@@ -302,7 +302,14 @@ function mapOrder(event, options, warnings, purchase, errors = []) {
     const beforeConfirmed = beforeGuest && isConfirmedStatus(before?.status);
     const afterConfirmed = guest && !deleted && isConfirmedStatus(p.status);
     if (event.op === 'create' && afterConfirmed && total > 0) {
-      events.push(guestLedgerEvent(event, `guest_debt_${event.entity_id}`,
+      // WEB-622: tao lai don guest sau xoa: guest_debt_<id> cu da ghi
+      // so bat bien + da dao rev_, gui lai cung id bi IMMUTABLE/
+      // RELATED_EVENT_REJECTED chan FIFO. Recreate (co base) dung id
+      // xac dinh theo seq, gui lai cung seq van dedupe dung 1 lan.
+      const guestDebtId = base !== undefined
+        ? `guest_debt_${event.entity_id}_r${event.seq ?? event.event_id}`
+        : `guest_debt_${event.entity_id}`;
+      events.push(guestLedgerEvent(event, guestDebtId,
         'RECEIVABLE', total, guest, String(event.entity_id), branchId,
         `Ghi no don guest ${guest.name}`, `${event.event_id}:guest-debt`));
     } else if (deleted && guest && isConfirmedStatus(p.status) && total > 0) {

@@ -175,8 +175,10 @@ function mapItems(items) {
 function mapCatalog(event, options, warnings) {
   const p = event.payload || {};
   const deleted = event.op === 'delete';
-  const action = deleted ? 'DELETE' : 'UPSERT';
   const base = baseVersionOf(event, options, warnings);
+  // WEB-622: create lai danh muc da ton tai Core = RESTORE tombstone.
+  const action = deleted ? 'DELETE'
+    : (event.op === 'create' && base !== undefined ? 'RESTORE' : 'UPSERT');
   if (event.entity === 'customer' || event.entity === 'supplier') {
     const entityType = event.entity === 'customer' ? 'customers' : 'suppliers';
     return [coreEvent(event, entityType, event.entity_id, action, withBase({
@@ -257,7 +259,13 @@ function mapOrder(event, options, warnings, purchase, errors = []) {
   const branchId = str(p.branch_id, p.branchId, options.branchId);
   const events = [];
   if (guest && !deleted && !isSnapshotEvent(event)) events.push(guestCustomerEvent(event, guest, p));
-  events.push(coreEvent(event, 'orders', event.entity_id, deleted ? 'DELETE' : 'UPSERT', withBase({
+  // WEB-622: create lai don da tung ton tai tren Core (base_version lay
+  // tu rejected server_version/bootstrap) la khoi phuc tombstone, phai
+  // gui RESTORE + base_version; UPSERT thuong bi VERSION_REQUIRED/
+  // OCC chan FIFO (Nhat Dang seq4633 failed chan 183 pending).
+  const orderAction = deleted ? 'DELETE'
+    : (event.op === 'create' && base !== undefined ? 'RESTORE' : 'UPSERT');
+  events.push(coreEvent(event, 'orders', event.entity_id, orderAction, withBase({
     id: String(event.entity_id),
     code: str(p.code, p.orderCode, p.order_code),
     order_code: str(p.order_code, p.orderCode, p.code),
@@ -272,6 +280,13 @@ function mapOrder(event, options, warnings, purchase, errors = []) {
     items: mapItems(p.items),
     extra_data: legacyExtra(event, {
       ...costExtra,
+      // WEB-622: ngay don nghiep vu app cu nam o orderDate, ban cu bo
+      // han nen Core khong co order_date, v2 suy tu updated_at UTC
+      // lech 924 don Nhat Dang. Giu order_date + created_at goc.
+      ...(str(p.orderDate, p.order_date, p.date)
+        ? { order_date: str(p.orderDate, p.order_date, p.date).slice(0, 10) } : {}),
+      ...(str(p.createdAt, p.created_at)
+        ? { created_at: str(p.createdAt, p.created_at) } : {}),
       order_type: purchase ? 'PURCHASE' : 'SALE',
       ...(purchase ? { supplier_id: str(p.supplier_id, p.supplierId) } : {}),
       ...(guest ? { customer_name: guest.name, is_guest: true } : {}),

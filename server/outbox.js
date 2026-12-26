@@ -343,7 +343,7 @@ function bootstrapRowVersion(row) {
 
 async function fetchCoreBaseVersion(event, { endpoint, token, fetchImpl, env, options, cache }) {
   const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
-  if (!collection || event.op === 'create') return undefined;
+  if (!collection) return undefined; // WEB-622: create lai cung can base
   const bootstrapEndpoint = options.bootstrapEndpoint
     || env.DUNVEX_OUTBOX_BOOTSTRAP_ENDPOINT
     || deriveBootstrapEndpoint(endpoint);
@@ -408,6 +408,7 @@ export async function runOutboxOnce(db, options = {}) {
   const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
   const limitPerOwner = Number(options.limitPerOwner) > 0 ? Number(options.limitPerOwner) : 100;
   const bootstrapCache = new Map(); // WEB-592: 1 bootstrap/owner/tick
+  const versionReplayed = new Set(); // WEB-622
 
   const owners = db.prepare(
     `SELECT DISTINCT owner_id FROM "${OUTBOX_TABLE}" WHERE status IN ('pending', 'failed') ORDER BY owner_id ASC`
@@ -440,6 +441,18 @@ export async function runOutboxOnce(db, options = {}) {
       `).get(ownerId);
       if (!row) break;
       if (row.status === 'failed') {
+        // WEB-622: head failed vi VERSION_REQUIRED/OCC truoc ban sua
+        // rebase duoc replay 1 lan moi tick (reset attempts); van loi
+        // thi exhaust lai thanh failed, khong lap vo han trong tick.
+        const replayKey = `${ownerId}:${row.seq}`;
+        if (/VERSION/.test(String(row.last_error || ''))
+          && !versionReplayed.has(replayKey)) {
+          versionReplayed.add(replayKey);
+          db.prepare(`UPDATE "${OUTBOX_TABLE}" SET status = 'pending',
+            attempts = 0, next_retry_at = NULL WHERE event_id = ?`)
+            .run(row.event_id);
+          continue;
+        }
         summary.deferred++;
         summary.owners[ownerId].stoppedAtSeq = row.seq;
         summary.owners[ownerId].reason = 'head_failed';
@@ -474,7 +487,14 @@ export async function runOutboxOnce(db, options = {}) {
         let baseVersion = Number.isFinite(Number(event.payload?._core_base_version))
           && event.payload?._core_base_version !== undefined
           ? Number(event.payload._core_base_version) : undefined;
-        if (baseVersion === undefined) {
+        // WEB-622: create that (chua tung gui entity nay) khong lay
+        // base; create lai sau khi da gui create/update/delete cung
+        // entity moi can base de RESTORE tombstone tren Core.
+        const recreate = event.op !== 'create' || !!db.prepare(
+          `SELECT 1 FROM "${OUTBOX_TABLE}" WHERE owner_id = ?
+           AND entity_id = ? AND status = 'sent' AND seq < ? LIMIT 1`)
+          .get(ownerId, event.entity_id, row.seq);
+        if (baseVersion === undefined && recreate) {
           baseVersion = await fetchCoreBaseVersion(event, {
             endpoint, token, fetchImpl, env, cache: bootstrapCache,
             options: {
@@ -570,7 +590,13 @@ export async function runOutboxOnce(db, options = {}) {
         if (mine) {
           const code = String(mine.error_code || mine.reason || mine.code || 'REJECTED');
           const message = String(mine.message || mine.guidance || '');
-          throw new Error(`core rejected: ${code}${message ? ` ${message}` : ''}`.slice(0, 500));
+          const err = new Error(`core rejected: ${code}${message ? ` ${message}` : ''}`.slice(0, 500));
+          // WEB-622: giu server_version Core bao de rebase chinh event
+          // nay (create lai tombstone khong co trong bootstrap).
+          const sv = Number(mine.server_version);
+          if (Number.isFinite(sv) && sv > 0) err.coreServerVersion = sv;
+          err.coreErrorCode = code;
+          throw err;
         }
         const duplicateAck = response.status === 409 && ackBody?.duplicate === true;
         if (!response.ok && !duplicateAck) {
@@ -583,16 +609,24 @@ export async function runOutboxOnce(db, options = {}) {
           throw new Error('receiver ack event_id mismatch');
         }
       } catch (err) {
-        // Version da cu (Core reject VERSION_*): bo base_version da luu
-        // de lan thu lai lay version hien tai, khong ket vinh vien.
-        if (/VERSION/.test(String(err?.message || '')) && event.payload?._core_base_version !== undefined) {
+        // WEB-622: Core bao server_version trong rejected -> luu lam
+        // _core_base_version de lan gui lai RESTORE/UPSERT dung moc,
+        // reset attempts (rebase la tien trien that, khong phai loi
+        // lap). Khong co server_version thi bo base cu lay bootstrap
+        // tuoi nhu truoc.
+        const rebased = /VERSION/.test(String(err?.message || ''))
+          && Number(err?.coreServerVersion) > 0;
+        if (rebased) {
+          updateOutboxPayload(db, event.event_id,
+            { ...event.payload, _core_base_version: Number(err.coreServerVersion) });
+        } else if (/VERSION/.test(String(err?.message || '')) && event.payload?._core_base_version !== undefined) {
           const { _core_base_version, ...rest } = event.payload;
           updateOutboxPayload(db, event.event_id, rest);
         }
         if (/VERSION/.test(String(err?.message || ''))) bootstrapCache.clear(); // WEB-592
-        const attempts = Number(row.attempts || 0) + 1;
-        const exhausted = attempts >= maxAttempts(env);
-        const nextRetryAt = new Date(nowMs + backoffMs(attempts, env)).toISOString();
+        const attempts = rebased ? 0 : Number(row.attempts || 0) + 1;
+        const exhausted = !rebased && attempts >= maxAttempts(env);
+        const nextRetryAt = new Date(nowMs + backoffMs(Math.max(1, attempts), env)).toISOString();
         db.prepare(`
           UPDATE "${OUTBOX_TABLE}"
           SET attempts = ?, status = ?, next_retry_at = ?, last_error = ?

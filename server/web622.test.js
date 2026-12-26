@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import Database from 'better-sqlite3';
+
+const { buildCorePush } = await import('./core-map.js');
+const { ensureOutboxTable, recordOutboxEvent, runOutboxOnce, listOutboxEvents } =
+  await import('./outbox.js');
+
+const OPTS = { branchId: 'branch-622', warehouseId: 'wh-622' };
+function ev(seq, entity, entityId, op, payload) {
+  return { event_id: `ev-622-${seq}`, owner_id: 'owner-622', seq, entity,
+    entity_id: entityId, op, payload, created_at: '2026-12-26T07:22:22.607Z' };
+}
+const orderPayload = {
+  customerId: 'cust-622', customerName: 'Khach 622', status: 'Đơn chốt',
+  orderDate: '2026-07-14', createdAt: '2026-07-14T03:00:00.000Z',
+  updatedAt: '2026-07-23T03:00:00.000Z', totalAmount: 17034000,
+  paidAmount: 0, items: [{ productId: 'prod-622', qty: 1, price: 17034000 }],
+};
+
+test('WEB-622 mapOrder giu order_date + created_at trong extra_data', () => {
+  const { push, errors } = buildCorePush([
+    ev(1, 'order', 'ord-622', 'create', orderPayload)], OPTS);
+  assert.deepEqual(errors, []);
+  const extra = push.events[0].payload.extra_data;
+  assert.equal(extra.order_date, '2026-07-14');
+  assert.equal(extra.created_at, '2026-07-14T03:00:00.000Z');
+});
+
+test('WEB-622 create lai don da ton tai Core (co base) -> RESTORE + base_version', () => {
+  const { push, errors } = buildCorePush([
+    ev(2, 'order', 'ord-622', 'create', orderPayload)],
+    { ...OPTS, baseVersions: { 'ord-622': 3 } });
+  assert.deepEqual(errors, []);
+  assert.equal(push.events[0].action, 'RESTORE');
+  assert.equal(push.events[0].payload.base_version, 3);
+});
+
+test('WEB-622 create that (khong base) van UPSERT khong base_version', () => {
+  const { push } = buildCorePush([
+    ev(3, 'order', 'ord-new-622', 'create', orderPayload)], OPTS);
+  assert.equal(push.events[0].action, 'UPSERT');
+  assert.equal(push.events[0].payload.base_version, undefined);
+});
+
+function makeDb() {
+  const db = new Database(':memory:');
+  ensureOutboxTable(db);
+  return db;
+}
+const ENV = {
+  DUNVEX_OUTBOX_ENABLED: '1', DUNVEX_OUTBOX_CORE_MODE: '1',
+  DUNVEX_OUTBOX_ENDPOINT: 'https://core.test/api/v1/app/sync/legacy-push',
+  DUNVEX_OUTBOX_TOKEN: 'token-622', DUNVEX_OUTBOX_OWNER_ALLOWLIST: 'owner-622',
+  DUNVEX_OUTBOX_BRANCH_ID: 'branch-622',
+};
+
+test('WEB-622 VERSION_REQUIRED rebase server_version roi gui lai dung 1 lan, FIFO sau chay tiep', async () => {
+  const db = makeDb();
+  recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'order',
+    entityId: 'ord-622', op: 'create', payload: orderPayload });
+  recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'customer',
+    entityId: 'cust-622', op: 'update', payload: { name: 'Khach 622' } });
+  const bodies = [];
+  let orderPushes = 0;
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('bootstrap')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify(
+        { data: { orders: [], customers: [{ id: 'cust-622', extra_data: { server_version: 2 } }] } }) };
+    }
+    const body = JSON.parse(init.body); bodies.push(body);
+    const first = body.events[0];
+    if (first.entity_type === 'orders' && ++orderPushes === 1) {
+      return { ok: false, status: 409, text: async () => JSON.stringify({
+        rejected_events: [{ event_id: first.event_id,
+          error_code: 'VERSION_REQUIRED', server_version: 3,
+          message: 'base_version is required' }] }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(
+      { acked_event_ids: body.events.map((e) => e.event_id) }) };
+  };
+  // Luot 1: bi VERSION_REQUIRED, phai luu base + giu pending (khong failed)
+  await runOutboxOnce(db, { env: ENV, fetchImpl, force: true });
+  let rows = listOutboxEvents(db, 'owner-622');
+  assert.equal(rows[0].status, 'pending');
+  assert.equal(rows[0].payload._core_base_version, 3);
+  // Luot 2 (sau backoff): RESTORE + base 3, ACK; event sau chay tiep
+  const summary = await runOutboxOnce(db, { env: ENV, fetchImpl, force: true,
+    now: () => Date.now() + 3600000 });
+  rows = listOutboxEvents(db, 'owner-622');
+  assert.deepEqual(rows.map((r) => r.status), ['sent', 'sent']);
+  const restorePush = bodies.find((b) => b.events[0].action === 'RESTORE');
+  assert.ok(restorePush, 'phai gui RESTORE');
+  assert.equal(restorePush.events[0].payload.base_version, 3);
+  assert.equal(restorePush.events[0].payload.extra_data.order_date, '2026-07-14');
+  assert.equal(summary.sent, 2);
+});
+
+test('WEB-622 failed head VERSION_REQUIRED duoc replay sau deploy, khong chan FIFO vinh vien', async () => {
+  const db = makeDb();
+  const e1 = recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'order',
+    entityId: 'ord-622', op: 'create', payload: orderPayload });
+  recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'customer',
+    entityId: 'cust-622', op: 'create', payload: { name: 'Khach 622' } });
+  db.prepare("UPDATE _outbox_events SET status='failed', attempts=20, last_error=? WHERE event_id=?")
+    .run('core rejected: VERSION_REQUIRED base_version is required', e1.event_id);
+  let orderPushes = 0;
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('bootstrap')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: { orders: [], customers: [] } }) };
+    }
+    const body = JSON.parse(init.body);
+    const first = body.events[0];
+    if (first.entity_type === 'orders' && ++orderPushes === 1) {
+      return { ok: false, status: 409, text: async () => JSON.stringify({
+        rejected_events: [{ event_id: first.event_id,
+          error_code: 'VERSION_REQUIRED', server_version: 3, message: 'x' }] }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(
+      { acked_event_ids: body.events.map((e) => e.event_id) }) };
+  };
+  await runOutboxOnce(db, { env: ENV, fetchImpl, force: true });
+  await runOutboxOnce(db, { env: ENV, fetchImpl, force: true,
+    now: () => Date.now() + 3600000 });
+  const rows = listOutboxEvents(db, 'owner-622');
+  assert.deepEqual(rows.map((r) => r.status), ['sent', 'sent']);
+});

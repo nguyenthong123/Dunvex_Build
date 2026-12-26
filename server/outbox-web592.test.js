@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, beforeEach } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
-import { countOutboxEvents, recordOutboxEvent, runOutboxOnce } from './outbox.js';
+import { countOutboxEvents, recordOutboxEvent, runOutboxOnce, resetBootstrapCache } from './outbox.js';
+
+// WEB-622: cache bootstrap song qua tick, test phai reset de cach ly.
+beforeEach(() => resetBootstrapCache());
 
 // WEB-592: endpoint legacy-push phai suy ra legacy-bootstrap de lay
 // base_version cho order update/delete; thieu la Core reject

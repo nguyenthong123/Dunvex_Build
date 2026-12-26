@@ -341,6 +341,14 @@ function bootstrapRowVersion(row) {
     ? Number(version) : undefined;
 }
 
+// WEB-622: bootstrap Nhat Dang rat nang (>20k dong), fetch lai moi tick
+// + moi entity trung lam FIFO xa ~7 event/phut (3.380 pending backfill
+// order_date se keo dai nhieu gio). Cache song qua tick theo
+// endpoint+token; ack server_applied_revision cap nhat version trong
+// cache; VERSION reject huy cache de lay ban tuoi.
+const sharedBootstrapCache = new Map();
+export function resetBootstrapCache() { sharedBootstrapCache.clear(); }
+
 async function fetchCoreBaseVersion(event, { endpoint, token, fetchImpl, env, options, cache }) {
   const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
   if (!collection) return undefined; // WEB-622: create lai cung can base
@@ -407,7 +415,7 @@ export async function runOutboxOnce(db, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || Number(env.DUNVEX_OUTBOX_TIMEOUT_MS) || 10000;
   const nowMs = typeof options.now === 'function' ? options.now() : Date.now();
   const limitPerOwner = Number(options.limitPerOwner) > 0 ? Number(options.limitPerOwner) : 100;
-  const bootstrapCache = new Map(); // WEB-592: 1 bootstrap/owner/tick
+  const bootstrapCache = sharedBootstrapCache; // WEB-622: cache qua tick
   const versionReplayed = new Set(); // WEB-622
 
   const owners = db.prepare(
@@ -649,11 +657,30 @@ export async function runOutboxOnce(db, options = {}) {
         SET status = 'sent', sent_at = ?, ack = ?, last_error = NULL, next_retry_at = NULL
         WHERE event_id = ?
       `).run(new Date(nowMs).toISOString(), ackBody ? JSON.stringify(ackBody).slice(0, 1000) : null, event.event_id);
-      // WEB-592: version entity vua push da doi tren Core, danh dau dirty
-      // de su kien sau cung entity lay bootstrap tuoi thay vi version cache.
+      // WEB-622: ack mang server_applied_revision = version moi tren
+      // Core, cap nhat thang vao cache de su kien sau cung entity dung
+      // lam base, khong fetch lai bootstrap nang. Khong co revision
+      // thi danh dau dirty nhu WEB-592.
+      const ackDetails = ackBody?.data?.ack_details || ackBody?.ack_details || [];
       for (const entry of bootstrapCache.values()) {
         const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
-        if (collection) entry.dirty.add(`${collection}:${event.entity_id}`);
+        if (!collection) continue;
+        const detail = Array.isArray(ackDetails) ? ackDetails.find((d) =>
+          String(d?.entity_id) === String(event.entity_id)
+          && Number.isFinite(Number(d?.server_applied_revision))) : null;
+        const rows = entry.snapshot?.[collection];
+        const row = Array.isArray(rows)
+          ? rows.find((r) => String(r.id) === String(event.entity_id)) : null;
+        if (detail && row) {
+          row.server_version = Number(detail.server_applied_revision);
+          entry.dirty.delete(`${collection}:${event.entity_id}`);
+        } else if (detail && Array.isArray(rows)) {
+          rows.push({ id: event.entity_id,
+            server_version: Number(detail.server_applied_revision) });
+          entry.dirty.delete(`${collection}:${event.entity_id}`);
+        } else {
+          entry.dirty.add(`${collection}:${event.entity_id}`);
+        }
       }
       summary.sent++;
       summary.owners[ownerId].sent++;

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import Database from 'better-sqlite3';
 
 const { buildCorePush } = await import('./core-map.js');
-const { ensureOutboxTable, recordOutboxEvent, runOutboxOnce, listOutboxEvents } =
+const { ensureOutboxTable, recordOutboxEvent, runOutboxOnce, listOutboxEvents, resetBootstrapCache } =
   await import('./outbox.js');
 
 const OPTS = { branchId: 'branch-622', warehouseId: 'wh-622' };
@@ -135,4 +135,37 @@ test('WEB-622 recreate don guest: guest-debt id moi theo seq, khong trung immuta
   assert.deepEqual(ids(first.push), ['guest_debt_ord-guest-622']);
   assert.deepEqual(ids(again.push), ['guest_debt_ord-guest-622_r11']);
   assert.equal(again.push.events.find((e) => e.entity_type === 'orders').action, 'RESTORE');
+});
+
+test('WEB-622 bootstrap cache qua tick, ack revision lam base tiep khong fetch lai', async () => {
+  resetBootstrapCache();
+  const db = makeDb();
+  for (let i = 0; i < 3; i++) {
+    recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'product',
+      entityId: 'prod-cache-622', op: 'update',
+      payload: { name: 'SP cache 622', price: 1000 + i } });
+  }
+  let bootstrapFetches = 0; let revision = 5; const bases = [];
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('bootstrap')) {
+      bootstrapFetches++;
+      return { ok: true, status: 200, text: async () => JSON.stringify(
+        { data: { products: [{ id: 'prod-cache-622', extra_data: { server_version: 5 } }] } }) };
+    }
+    const body = JSON.parse(init.body);
+    bases.push(body.events[0].payload.base_version);
+    revision++;
+    return { ok: true, status: 200, text: async () => JSON.stringify({
+      acked_event_ids: body.events.map((e) => e.event_id),
+      data: { ack_details: body.events.map((e) => ({ event_id: e.event_id,
+        entity_type: e.entity_type, entity_id: e.entity_id,
+        server_applied_revision: revision })) } }) };
+  };
+  await runOutboxOnce(db, { env: ENV, fetchImpl, force: true, limitPerOwner: 1 });
+  await runOutboxOnce(db, { env: ENV, fetchImpl, force: true, limitPerOwner: 1 });
+  await runOutboxOnce(db, { env: ENV, fetchImpl, force: true, limitPerOwner: 1 });
+  assert.deepEqual(listOutboxEvents(db, 'owner-622').map((r) => r.status),
+    ['sent', 'sent', 'sent']);
+  assert.deepEqual(bases, [5, 6, 7]);
+  assert.equal(bootstrapFetches, 1);
 });

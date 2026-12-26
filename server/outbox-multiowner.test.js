@@ -74,18 +74,21 @@ function mockCore({ rejectOwnerB = false } = {}) {
   const records = new Map();
   const fetchImpl = async (url, init) => {
     const body = JSON.parse(init.body);
+    // WEB-622: batch push, ghi call cho tung event trong lo.
+    for (const event of body.events) {
+      calls.push({
+        url,
+        authorization: init.headers.Authorization,
+        idempotencyKey: event.event_id,
+        restoreEpoch: body.restore_epoch,
+        deviceId: body.device_id,
+        eventId: event.event_id,
+        branchId: event.payload.branch_id,
+        warehouseId: event.payload.warehouse_id,
+        legacyOwner: event.payload.extra_data?.legacy_owner_id,
+      });
+    }
     const event = body.events[0];
-    calls.push({
-      url,
-      authorization: init.headers.Authorization,
-      idempotencyKey: init.headers['Idempotency-Key'],
-      restoreEpoch: body.restore_epoch,
-      deviceId: body.device_id,
-      eventId: event.event_id,
-      branchId: event.payload.branch_id,
-      warehouseId: event.payload.warehouse_id,
-      legacyOwner: event.payload.extra_data?.legacy_owner_id,
-    });
     if (rejectOwnerB && init.headers.Authorization === 'Bearer token-b-582') {
       return {
         ok: false, status: 403,
@@ -98,11 +101,15 @@ function mockCore({ rejectOwnerB = false } = {}) {
         }),
       };
     }
-    const duplicate = records.has(event.event_id);
-    if (!duplicate) records.set(event.event_id, event);
+    let duplicate = false;
+    for (const ev of body.events) {
+      if (records.has(ev.event_id)) duplicate = true;
+      else records.set(ev.event_id, ev);
+    }
     return {
       ok: true, status: 200,
-      text: async () => JSON.stringify({ ack: true, duplicate }),
+      text: async () => JSON.stringify({ ack: true, duplicate,
+        acked_event_ids: body.events.map((e) => e.event_id) }),
     };
   };
   return { calls, records, fetchImpl };

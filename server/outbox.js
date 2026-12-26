@@ -485,6 +485,7 @@ export async function runOutboxOnce(db, options = {}) {
       }
 
       const event = parseEventRow(row);
+      let batch = [{ row, event }]; // WEB-622 batch push
       // WEB-573: core mode (tenant test) map sang contract Core events-v2
       // truoc khi day; mac dinh tat, chi bat bang env/options rieng.
       const coreMode = options.coreMode === true
@@ -573,6 +574,54 @@ export async function runOutboxOnce(db, options = {}) {
           break;
         }
         body = mapped.push;
+        // WEB-622: gom toi 50 event lien tiep mot request (Core xu ly
+        // tung event trong mang theo thu tu). Dung truoc entity trung
+        // (base version event sau phu thuoc ack event truoc), failed/
+        // backoff/map loi. Xa 3.2k backfill tu ~6/phut len theo lo.
+        const batchSize = Math.max(1, Number(options.batchSize)
+          || Number(env.DUNVEX_OUTBOX_BATCH_SIZE) || 50);
+        if (batchSize > 1) {
+          const seenEntities = new Set([event.entity_id]);
+          const nextRows = db.prepare(`
+            SELECT * FROM "${OUTBOX_TABLE}"
+            WHERE owner_id = ? AND status = 'pending' AND seq > ?
+            ORDER BY seq ASC LIMIT ?`).all(ownerId, row.seq, batchSize - 1);
+          for (const nextRow of nextRows) {
+            if (nextRow.next_retry_at && Date.parse(nextRow.next_retry_at) > nowMs) break;
+            const nextEvent = parseEventRow(nextRow);
+            if (seenEntities.has(nextEvent.entity_id)) break;
+            let nextBase = Number.isFinite(Number(nextEvent.payload?._core_base_version))
+              && nextEvent.payload?._core_base_version !== undefined
+              ? Number(nextEvent.payload._core_base_version) : undefined;
+            const nextRecreate = nextEvent.op !== 'create' || !!db.prepare(
+              `SELECT 1 FROM "${OUTBOX_TABLE}" WHERE owner_id = ?
+               AND entity_id = ? AND status = 'sent' AND seq < ? LIMIT 1`)
+              .get(ownerId, nextEvent.entity_id, nextRow.seq);
+            if (nextBase === undefined && nextRecreate) {
+              nextBase = await fetchCoreBaseVersion(nextEvent, {
+                endpoint, token, fetchImpl, env, cache: bootstrapCache,
+                options: { ...options,
+                  bootstrapEndpoint: ownerCfg.bootstrapEndpoint
+                    || env.DUNVEX_OUTBOX_BOOTSTRAP_ENDPOINT
+                    || (ownerConfigs.present ? deriveBootstrapEndpoint(endpoint) : undefined) },
+              });
+              if (nextBase !== undefined) {
+                nextEvent.payload = { ...nextEvent.payload, _core_base_version: nextBase };
+                updateOutboxPayload(db, nextEvent.event_id, nextEvent.payload);
+              }
+            }
+            const nextMapped = buildCorePush([nextEvent], {
+              branchId: ownerCfg.branchId, warehouseId: ownerCfg.warehouseId,
+              deviceId: ownerCfg.deviceId, employeeMap: ownerCfg.employeeMap,
+              restoreEpoch: ownerCfg.restoreEpoch,
+              ...(nextBase === undefined ? {} : { baseVersions: { [nextEvent.entity_id]: nextBase } }),
+            });
+            if (nextMapped.errors.length || !nextMapped.push.events.length) break;
+            body.events.push(...nextMapped.push.events);
+            batch.push({ row: nextRow, event: nextEvent });
+            seenEntities.add(nextEvent.entity_id);
+          }
+        }
       }
       let ackBody = null;
       try {
@@ -604,8 +653,9 @@ export async function runOutboxOnce(db, options = {}) {
           ? ackBody.rejected_events
           : (Array.isArray(ackBody?.data?.rejected_events) ? ackBody.data.rejected_events : []);
         // WEB-576: doi khach/don sinh 2 su kien con event_id:<rev|new>.
-        const mine = rejected.find((item) => item?.event_id === event.event_id
-          || String(item?.event_id || '').startsWith(`${event.event_id}:`));
+        const mine = rejected.find((item) => batch.some(({ event: be }) =>
+          item?.event_id === be.event_id
+          || String(item?.event_id || '').startsWith(`${be.event_id}:`)));
         if (mine) {
           const code = String(mine.error_code || mine.reason || mine.code || 'REJECTED');
           const message = String(mine.message || mine.guidance || '');
@@ -615,6 +665,11 @@ export async function runOutboxOnce(db, options = {}) {
           const sv = Number(mine.server_version);
           if (Number.isFinite(sv) && sv > 0) err.coreServerVersion = sv;
           err.coreErrorCode = code;
+          err.batchRejected = batch.find(({ event: be }) =>
+            mine.event_id === be.event_id
+            || String(mine.event_id || '').startsWith(`${be.event_id}:`));
+          err.batchAckedIds = ackBody?.data?.acked_event_ids
+            || ackBody?.acked_event_ids || [];
           throw err;
         }
         const duplicateAck = response.status === 409 && ackBody?.duplicate === true;
@@ -633,17 +688,30 @@ export async function runOutboxOnce(db, options = {}) {
         // reset attempts (rebase la tien trien that, khong phai loi
         // lap). Khong co server_version thi bo base cu lay bootstrap
         // tuoi nhu truoc.
+        const errEvent = err?.batchRejected?.event || event;
+        const errRow = err?.batchRejected?.row || row;
+        // WEB-622: event trong lo da ack thi danh dau sent, chi event
+        // bi reject moi backoff/rebase, khong gui lai phan da ack.
+        for (const item of batch) {
+          if (item.event.event_id === errEvent.event_id) continue;
+          if ((err?.batchAckedIds || []).includes(item.event.event_id)) {
+            db.prepare(`UPDATE "${OUTBOX_TABLE}" SET status = 'sent',
+              sent_at = ?, last_error = NULL, next_retry_at = NULL
+              WHERE event_id = ?`).run(new Date(nowMs).toISOString(), item.event.event_id);
+            summary.sent++; summary.owners[ownerId].sent++;
+          }
+        }
         const rebased = /VERSION/.test(String(err?.message || ''))
           && Number(err?.coreServerVersion) > 0;
         if (rebased) {
-          updateOutboxPayload(db, event.event_id,
-            { ...event.payload, _core_base_version: Number(err.coreServerVersion) });
-        } else if (/VERSION/.test(String(err?.message || '')) && event.payload?._core_base_version !== undefined) {
-          const { _core_base_version, ...rest } = event.payload;
-          updateOutboxPayload(db, event.event_id, rest);
+          updateOutboxPayload(db, errEvent.event_id,
+            { ...errEvent.payload, _core_base_version: Number(err.coreServerVersion) });
+        } else if (/VERSION/.test(String(err?.message || '')) && errEvent.payload?._core_base_version !== undefined) {
+          const { _core_base_version, ...rest } = errEvent.payload;
+          updateOutboxPayload(db, errEvent.event_id, rest);
         }
         if (/VERSION/.test(String(err?.message || ''))) bootstrapCache.clear(); // WEB-592
-        const attempts = rebased ? 0 : Number(row.attempts || 0) + 1;
+        const attempts = rebased ? 0 : Number(errRow.attempts || 0) + 1;
         const exhausted = !rebased && attempts >= maxAttempts(env);
         const nextRetryAt = new Date(nowMs + backoffMs(Math.max(1, attempts), env)).toISOString();
         db.prepare(`
@@ -655,25 +723,27 @@ export async function runOutboxOnce(db, options = {}) {
           exhausted ? 'failed' : 'pending',
           exhausted ? null : nextRetryAt,
           safeErrorMessage(err, token),
-          event.event_id
+          errEvent.event_id
         );
         summary.failed++;
-        summary.owners[ownerId].stoppedAtSeq = row.seq;
+        summary.owners[ownerId].stoppedAtSeq = errRow.seq;
         summary.owners[ownerId].reason = exhausted ? 'head_failed' : 'send_error';
         break; // giữ thứ tự: seq sau không vượt seq đang lỗi
       }
 
-      db.prepare(`
-        UPDATE "${OUTBOX_TABLE}"
-        SET status = 'sent', sent_at = ?, ack = ?, last_error = NULL, next_retry_at = NULL
-        WHERE event_id = ?
-      `).run(new Date(nowMs).toISOString(), ackBody ? JSON.stringify(ackBody).slice(0, 1000) : null, event.event_id);
+      for (const item of batch) {
+        db.prepare(`
+          UPDATE "${OUTBOX_TABLE}"
+          SET status = 'sent', sent_at = ?, ack = ?, last_error = NULL, next_retry_at = NULL
+          WHERE event_id = ?
+        `).run(new Date(nowMs).toISOString(), ackBody ? JSON.stringify(ackBody).slice(0, 1000) : null, item.event.event_id);
+      }
       // WEB-622: ack mang server_applied_revision = version moi tren
       // Core, cap nhat thang vao cache de su kien sau cung entity dung
       // lam base, khong fetch lai bootstrap nang. Khong co revision
       // thi danh dau dirty nhu WEB-592.
       const ackDetails = ackBody?.data?.ack_details || ackBody?.ack_details || [];
-      for (const entry of bootstrapCache.values()) {
+      for (const { event } of batch) for (const entry of bootstrapCache.values()) {
         const collection = CORE_BOOTSTRAP_COLLECTION[event.entity];
         if (!collection) continue;
         const detail = Array.isArray(ackDetails) ? ackDetails.find((d) =>
@@ -693,8 +763,9 @@ export async function runOutboxOnce(db, options = {}) {
           entry.dirty.add(`${collection}:${event.entity_id}`);
         }
       }
-      summary.sent++;
-      summary.owners[ownerId].sent++;
+      summary.sent += batch.length;
+      summary.owners[ownerId].sent += batch.length;
+      sentForOwner += batch.length - 1;
     }
   }
   return summary;

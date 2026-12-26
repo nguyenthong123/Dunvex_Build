@@ -191,3 +191,34 @@ test('WEB-622 bootstrap treo thi timeout, khong treo ca tick FIFO', async () => 
   assert.ok(Date.now() - started < 5000, 'tick khong duoc treo theo bootstrap');
   assert.equal(summary.sent, 1);
 });
+
+test('WEB-622 batch push nhieu event mot request, FIFO giu nguyen', async () => {
+  resetBootstrapCache();
+  const db = makeDb();
+  for (let i = 0; i < 3; i++) {
+    recordOutboxEvent(db, { ownerId: 'owner-622', entity: 'product',
+      entityId: `prod-batch-622-${i}`, op: 'update',
+      payload: { name: `SP batch ${i}`, price: 1000 + i } });
+  }
+  let posts = 0;
+  const fetchImpl = async (url, init) => {
+    if (String(url).includes('bootstrap')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ data: {
+        products: [0, 1, 2].map((i) => ({ id: `prod-batch-622-${i}`,
+          extra_data: { server_version: 5 } })) } }) };
+    }
+    posts++;
+    const body = JSON.parse(init.body);
+    assert.equal(body.events.length, 3);
+    return { ok: true, status: 200, text: async () => JSON.stringify({
+      acked_event_ids: body.events.map((e) => e.event_id),
+      data: { ack_details: body.events.map((e) => ({ event_id: e.event_id,
+        entity_type: e.entity_type, entity_id: e.entity_id,
+        server_applied_revision: 6 })) } }) };
+  };
+  const summary = await runOutboxOnce(db, { env: ENV, fetchImpl, force: true });
+  assert.equal(posts, 1);
+  assert.equal(summary.sent, 3);
+  assert.deepEqual(listOutboxEvents(db, 'owner-622').map((r) => r.status),
+    ['sent', 'sent', 'sent']);
+});

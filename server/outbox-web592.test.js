@@ -142,25 +142,31 @@ test('WEB-592 cache bootstrap 1 tick: don khac dung cache, cung don lay tuoi', a
       };
     }
     const body = JSON.parse(init.body);
-    const ev = body.events[0];
-    pushed.push([ev.entity_id, ev.payload.base_version]);
-    if (ev.payload.base_version !== versions[ev.entity_id]) {
-      return {
-        ok: false, status: 409,
-        text: async () => JSON.stringify({
-          rejected_events: [{
-            event_id: ev.event_id, error_code: 'OCC_VERSION_CONFLICT',
-            message: 'base_version khong khop server_version',
-          }],
-        }),
-      };
+    // WEB-622: batch push, mock xu ly tung event trong lo theo thu tu.
+    for (const ev of body.events) {
+      pushed.push([ev.entity_id, ev.payload.base_version]);
+      if (ev.payload.base_version !== versions[ev.entity_id]) {
+        return {
+          ok: false, status: 409,
+          text: async () => JSON.stringify({
+            rejected_events: [{
+              event_id: ev.event_id, error_code: 'OCC_VERSION_CONFLICT',
+              message: 'base_version khong khop server_version',
+            }],
+          }),
+        };
+      }
+      versions[ev.entity_id]++; // Core tang server_version sau moi update
     }
-    versions[ev.entity_id]++; // Core tang server_version sau moi update
-    return { ok: true, status: 200, text: async () => JSON.stringify({ ack: true }) };
+    return { ok: true, status: 200, text: async () => JSON.stringify({
+      ack: true, acked_event_ids: body.events.map((e) => e.event_id),
+      data: { ack_details: body.events.map((e) => ({ event_id: e.event_id,
+        entity_type: e.entity_type, entity_id: e.entity_id,
+        server_applied_revision: versions[e.entity_id] })) } }) };
   };
   const summary = await runOutboxOnce(db, { env: env592(), fetchImpl });
   assert.equal(summary.sent, 3);
   assert.deepEqual(pushed, [['ord-592-a', 3], ['ord-592-b', 5], ['ord-592-a', 4]]);
-  assert.equal(gets, 2); // 1 lan dau + 1 lan cung don a sau khi dirty
+  assert.equal(gets, 1); // WEB-622 cache qua tick + ack revision, khong fetch lai
   db.close();
 });

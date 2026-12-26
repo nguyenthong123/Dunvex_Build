@@ -222,3 +222,18 @@ test('WEB-622 batch push nhieu event mot request, FIFO giu nguyen', async () => 
   assert.deepEqual(listOutboxEvents(db, 'owner-622').map((r) => r.status),
     ['sent', 'sent', 'sent']);
 });
+
+test('WEB-622 audit profit: totalProfit tinh lai total-cost-shipping, khong copy stored lech 310k', () => {
+  const payload = { ...orderPayload, totalAmount: 9990000, subTotal: 9990000,
+    totalCost: 9266000, totalProfit: 1034000, adjustmentValue: 0,
+    discountValue: 0 };
+  const { push, errors } = buildCorePush([
+    ev(6221, 'order', 'ord-profit-622', 'update', payload)], OPTS);
+  assert.deepEqual(errors, []);
+  const extra = push.events[0].payload.extra_data;
+  assert.equal(extra.totalProfit, 724000);
+  assert.equal(extra.total_profit, 724000);
+  const ship = { ...payload, totalAmount: 10000000, adjustmentValue: 50000 };
+  const r2 = buildCorePush([ev(6222, 'order', 'ord-profit-623', 'update', ship)], OPTS);
+  assert.equal(r2.push.events[0].payload.extra_data.totalProfit, 10000000 - 9266000 - 50000);
+});

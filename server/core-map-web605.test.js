@@ -35,7 +35,10 @@ test('WEB-605 map don giu buyPrice + totalCost/totalProfit/discount/ship', () =>
   assert.equal(order.payment_status, 'PAID');
   assert.equal(order.extra_data.totalCost, 800000);
   assert.equal(order.extra_data.total_cost, 800000);
-  assert.equal(order.extra_data.totalProfit, 300000);
+  // WEB-622 audit: totalProfit tinh lai total-cost-shipping
+  // (1.150.000-800.000-100.000), khong copy stored 300.000 lech
+  // cong thuc WEB-611 nhu don Nhat Dang lech 310.000.
+  assert.equal(order.extra_data.totalProfit, 250000);
   assert.equal(order.extra_data.discountValue, 50000);
   assert.equal(order.extra_data.rebateAmount, 0);
   assert.equal(order.extra_data.adjustmentValue, 100000);

@@ -33,6 +33,34 @@ function sanitize(doc) {
   }
   return out;
 }
+// WEB-622 audit profit 310k: replay dung 1 don de Core nhan
+// totalProfit tinh lai (core-map total-cost-shipping). Payload doc +
+// _before cung doc nen delta no = 0, khong adjustment. Idempotent:
+// da co su kien _web622_profit_repair cho don thi bo qua.
+//   node server/web622-backfill-order-date.mjs [ownerId] --profit-order <orderId> [--dry-run]
+const profitIdx = process.argv.indexOf('--profit-order');
+if (profitIdx >= 0) {
+  const orderId = process.argv[profitIdx + 1];
+  const row = db.prepare('SELECT id, doc FROM orders WHERE id = ?').get(orderId);
+  if (!row) { console.log(JSON.stringify({ profitOrder: orderId, found: false })); db.close(); process.exit(1); }
+  const doc = JSON.parse(row.doc);
+  const already = db.prepare(`SELECT COUNT(*) AS n FROM _outbox_events
+    WHERE owner_id = ? AND entity_id = ?
+    AND payload LIKE '%_web622_profit_repair%'`).get(ownerId, orderId).n;
+  let enqueued = 0;
+  if (!already && !dryRun) {
+    recordOutboxEvent(db, { ownerId, entity: 'order', entityId: orderId,
+      op: 'update', payload: { ...sanitize(doc), _before: sanitize(doc),
+        _web622_profit_repair: 'total_profit_recalc' } });
+    enqueued = 1;
+  }
+  console.log(JSON.stringify({ profitOrder: orderId, dryRun,
+    ownerMatch: doc.ownerId === ownerId, already, enqueued,
+    totalAmount: doc.totalAmount, totalCost: doc.totalCost,
+    totalProfitStored: doc.totalProfit }));
+  db.close();
+  process.exit(0);
+}
 const done = new Set(db.prepare(
   `SELECT entity_id FROM _outbox_events WHERE owner_id = ?
    AND payload LIKE '%_web622_backfill%'`).all(ownerId).map((r) => r.entity_id));

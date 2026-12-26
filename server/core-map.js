@@ -236,6 +236,19 @@ function mapOrder(event, options, warnings, purchase, errors = []) {
     costExtra.totalProfit = num(p.totalProfit, p.total_profit);
     costExtra.total_profit = costExtra.totalProfit;
   }
+  // WEB-622 audit: totalProfit luu o app cu co the lech cong thuc
+  // (Nhat Dang 1 don lech 310.000: margin dong hang 1.034.000 nhung
+  // tong don da giam con 9.990.000, gia von 9.266.000). Don ban co
+  // totalCost thi tinh lai nhu WEB-611: total - totalCost - shipping
+  // (shipping = adjustmentValue/shipping_fee da map o duoi), khong
+  // copy stored lech sang Core. Khong totalCost thi giu stored lam
+  // thong tin duy nhat, khong bia gia von.
+  if (!purchase && hasNumField('totalCost', 'total_cost')) {
+    const shipping = num(p.adjustmentValue, p.adjustment_value,
+      p.shipping_fee, p.ship, p.shippingFee);
+    costExtra.totalProfit = total - costExtra.totalCost - shipping;
+    costExtra.total_profit = costExtra.totalProfit;
+  }
   if (hasNumField('discountValue', 'discount_amount', 'discount')) {
     costExtra.discountValue = num(p.discountValue, p.discount_amount, p.discount);
     costExtra.discount_amount = costExtra.discountValue;

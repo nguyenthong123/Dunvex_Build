@@ -17,10 +17,26 @@ const dryRun = process.argv.includes('--dry-run');
 const dbPath = process.env.DUNVEX_DB_PATH || '/home/zomby/dunvex_app/data/dunvex.db';
 const db = new Database(dbPath);
 
+// WEB-622: don cu tham chieu khach/san pham da xoa khoi app cu (65 don
+// thieu khach, 308 don thieu san pham luc 00:56 ICT 27/12) bi Core
+// reject MISSING_DEPENDENCY chan FIFO. Payload backfill dat id thieu
+// thanh null (giu ten snapshot tren don/item, khach thanh guest theo
+// ten don, delta no = 0 vi _before cung ban da sanitize).
+const customerIds = new Set(db.prepare('SELECT id FROM customers').all().map((r) => r.id));
+const productIds = new Set(db.prepare('SELECT id FROM products').all().map((r) => r.id));
+function sanitize(doc) {
+  const out = { ...doc };
+  if (out.customerId && !customerIds.has(out.customerId)) out.customerId = null;
+  if (Array.isArray(out.items)) {
+    out.items = out.items.map((it) => (it?.productId && !productIds.has(it.productId)
+      ? { ...it, productId: null } : it));
+  }
+  return out;
+}
 const done = new Set(db.prepare(
   `SELECT entity_id FROM _outbox_events WHERE owner_id = ?
    AND payload LIKE '%_web622_backfill%'`).all(ownerId).map((r) => r.entity_id));
-let scanned = 0; let lech = 0; let enqueued = 0; let skipped = 0;
+let scanned = 0; let lech = 0; let enqueued = 0; let skipped = 0; let repaired = 0;
 const tx = db.transaction(() => {
   for (const row of db.prepare('SELECT id, doc FROM orders').all()) {
     let doc; try { doc = JSON.parse(row.doc); } catch { continue; }
@@ -33,11 +49,30 @@ const tx = db.transaction(() => {
     if (done.has(row.id)) { skipped++; continue; }
     if (!dryRun) {
       recordOutboxEvent(db, { ownerId, entity: 'order', entityId: row.id,
-        op: 'update', payload: { ...doc, _before: doc, _web622_backfill: 'order_date' } });
+        op: 'update', payload: { ...sanitize(doc), _before: sanitize(doc), _web622_backfill: 'order_date' } });
     }
     enqueued++;
   }
 });
 tx();
-console.log(JSON.stringify({ ownerId, dryRun, scanned, lech, enqueued, skipped }));
+// Repair pending backfill da enqueue truoc ban sanitize: chi sua
+// payload chua sent, reset attempts/backoff de FIFO chay lai ngay.
+if (!dryRun) {
+  const repair = db.transaction(() => {
+    for (const row of db.prepare(`SELECT event_id, payload FROM _outbox_events
+      WHERE owner_id = ? AND status = 'pending'
+      AND payload LIKE '%_web622_backfill%'`).all(ownerId)) {
+      let payload; try { payload = JSON.parse(row.payload); } catch { continue; }
+      const fixed = sanitize(payload);
+      if (payload._before) fixed._before = sanitize(payload._before);
+      if (JSON.stringify(fixed) === JSON.stringify(payload)) continue;
+      db.prepare(`UPDATE _outbox_events SET payload = ?, attempts = 0,
+        next_retry_at = NULL, last_error = NULL WHERE event_id = ?`)
+        .run(JSON.stringify(fixed), row.event_id);
+      repaired++;
+    }
+  });
+  repair();
+}
+console.log(JSON.stringify({ ownerId, dryRun, scanned, lech, enqueued, skipped, repaired }));
 db.close();

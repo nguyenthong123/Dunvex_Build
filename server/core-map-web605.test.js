@@ -82,6 +82,11 @@ test('WEB-605 guest ten dai: event_id guest khong vuot 128', () => {
   const payload = {
     ...orderPayload(1150000), customerId: '',
     customerName: 'KHACH SAT NHA HANG K JANG NHA CHUNG RUOU DAI',
+    // ADJ-FIX-0803: update guest phai co _before (nhap -> chot).
+    _before: {
+      ...orderPayload(0), customerId: '', status: 'Đơn nháp',
+      customerName: 'KHACH SAT NHA HANG K JANG NHA CHUNG RUOU DAI',
+    },
   };
   const event = {
     ...ev(30, 'order', longId, 'update', payload),

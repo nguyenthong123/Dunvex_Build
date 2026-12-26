@@ -701,3 +701,34 @@ test('WEB-604 phieu thu guest + sua/xoa don guest bu tru dung mot lan', () => {
   assert.equal(draft.events.some((e) => e.entity_type === 'debts_ledger'), false);
   assert.equal(draft.events[1].payload.customer_id, 'guest_KHACH NHAP');
 });
+
+test('ADJ-FIX-0803: sua don guest khong nhan doi ghi no', () => {
+  const base = { customerId: '', customerName: 'THANH SY TEST', status: 'Đơn chốt', totalAmount: 3130000 };
+  // Sua note, total khong doi, co _before: khong sinh ledger.
+  const note = mapOutboxEvent(ev(910, 'order', 'ord-guest-adj', 'update', {
+    ...base, note: 'doi ghi chu', _before: { ...base },
+  }), OPTS);
+  assert.deepEqual(note.errors, []);
+  assert.equal(note.events.some((e) => e.entity_type === 'debts_ledger'), false);
+  // Tang total 3.010.000 -> 3.130.000: chi delta 120.000.
+  const grow = mapOutboxEvent(ev(911, 'order', 'ord-guest-adj', 'update', {
+    ...base, _before: { ...base, totalAmount: 3010000 },
+  }), OPTS);
+  const growLed = grow.events.filter((e) => e.entity_type === 'debts_ledger');
+  assert.equal(growLed.length, 1);
+  assert.equal(growLed[0].payload.amount, 120000);
+  // Thieu _before (loi cu adj_4297/4315/4359): bao loi giu pending,
+  // tuyet doi khong sinh guest_new toan bo total.
+  const noBefore = mapOutboxEvent(ev(912, 'order', 'ord-guest-adj', 'update', { ...base }), OPTS);
+  assert.equal(noBefore.events.length, 0);
+  assert.equal(noBefore.errors.length, 1);
+  assert.match(noBefore.errors[0], /_before/);
+  // Nhap -> chot co _before: guest_new dung 1 lan toan bo total.
+  const confirm = mapOutboxEvent(ev(913, 'order', 'ord-guest-adj', 'update', {
+    ...base, _before: { ...base, status: 'Đơn nháp' },
+  }), OPTS);
+  const confirmLed = confirm.events.filter((e) => e.entity_type === 'debts_ledger');
+  assert.equal(confirmLed.length, 1);
+  assert.equal(confirmLed[0].entity_id, 'adj_913_ord-guest-adj_guest_new');
+  assert.equal(confirmLed[0].payload.amount, 3130000);
+});

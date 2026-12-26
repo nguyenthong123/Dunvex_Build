@@ -230,6 +230,17 @@ export function recordOutboxEvent(db, { ownerId, entity, entityId, op, payload }
 /** Cập nhật payload của 1 sự kiện pending (gộp dòng đơn ghi sau trong tx). */
 export function updateOutboxPayload(db, eventId, payload) {
   if (!outboxTableExists(db)) return false;
+  // ADJ-FIX-0803: gop dong don khong duoc lam mat _before cua su kien
+  // orders update (core-map can delta ghi no guest).
+  if (payload && !payload._before) {
+    const row = db.prepare(
+      `SELECT payload FROM "${OUTBOX_TABLE}" WHERE event_id = ? AND status = 'pending'`
+    ).get(eventId);
+    try {
+      const old = row ? JSON.parse(row.payload) : null;
+      if (old?._before) payload = { ...payload, _before: old._before };
+    } catch { /* payload cu hong: giu nguyen payload moi */ }
+  }
   const result = db.prepare(
     `UPDATE "${OUTBOX_TABLE}" SET payload = ? WHERE event_id = ? AND status = 'pending'`
   ).run(JSON.stringify(sanitizePayload(payload ?? {})), eventId);

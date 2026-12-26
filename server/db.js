@@ -151,6 +151,10 @@ function captureOutboxEvent(collection, op, doc, previousDoc) {
       : { id: entityId, ownerId, deleted: true, deletedAt: new Date().toISOString() };
   } else if (immutableLedger && op === 'update' && previousDoc) {
     payload = { ...doc, _before: previousDoc };
+  } else if (collection === 'orders' && op === 'update' && previousDoc) {
+    // ADJ-FIX-0803: don guest sua phai mang _before de core-map tinh
+    // delta ghi no; thieu _before moi lan sua sinh lai toan bo total.
+    payload = { ...orderPayload(doc), _before: previousDoc };
   } else {
     payload = collection === 'orders' ? orderPayload(doc) : doc;
   }
@@ -185,7 +189,9 @@ function coalesceOrderItem(doc, previousDoc) {
     if (order) updateOutboxPayload(db, eventId, orderPayload(order));
     return;
   }
-  if (order) captureOutboxEvent('orders', 'update', order, null);
+  // ADJ-FIX-0803: chi doi dong don, ban ghi don khong doi -> _before =
+  // order hien tai de delta ghi no guest = 0, khong sinh guest_new.
+  if (order) captureOutboxEvent('orders', 'update', order, order);
 }
 
 function captureEligible(collection, ownerId) {

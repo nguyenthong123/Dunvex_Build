@@ -210,7 +210,7 @@ function mapCatalog(event, options, warnings) {
   }, base))];
 }
 
-function mapOrder(event, options, warnings, purchase) {
+function mapOrder(event, options, warnings, purchase, errors = []) {
   const p = event.payload || {};
   const before = beforeOf(p);
   const deleted = event.op === 'delete';
@@ -295,6 +295,13 @@ function mapOrder(event, options, warnings, purchase) {
         'RECEIPT', total, guest, String(event.entity_id), branchId,
         `Dao ghi no don guest ${guest.name} (xoa don)`, `${event.event_id}:guest-debt-rev`));
     } else if (event.op === 'update') {
+      // ADJ-FIX-0803: sua don guest ma khong co _before thi khong biet
+      // truoc da chot/ghi no chua; sinh guest_new toan bo total la nhan
+      // doi (adj_4297/4315/4359). Giu pending bao loi, khong day lech.
+      if (!before && afterConfirmed) {
+        errors.push(`order:${event.entity_id} sua don guest thieu ban ghi cu (_before) de tinh delta ghi no, giu pending khong day lech no`);
+        return [];
+      }
       if (beforeConfirmed && (!afterConfirmed || beforeGuest.id !== guest.id) && beforeTotal > 0) {
         events.push(guestLedgerEvent(event, `${adjId(event)}_guest_rev`,
           'RECEIPT', beforeTotal, beforeGuest, String(event.entity_id), branchId,
@@ -788,7 +795,7 @@ export function mapOutboxEvent(event, options = {}) {
       events = mapCatalog(event, options, warnings);
       break;
     case 'order':
-      events = mapOrder(event, options, warnings, false);
+      events = mapOrder(event, options, warnings, false, errors);
       break;
     case 'purchase_order':
       events = mapOrder(event, options, warnings, true);

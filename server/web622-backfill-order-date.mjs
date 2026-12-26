@@ -1,7 +1,10 @@
 // WEB-622: backfill order_date cho don Nhat Dang lech ngay tren Core.
-// Chi enqueue su kien order update (payload = doc hien tai + _before
-// cung doc, delta ghi no guest = 0, khong adjustment/tien) cho don co
-// orderDate khac ngay updatedAt UTC (ngay v2 dang suy). Idempotent:
+// Enqueue su kien order update (payload = doc hien tai + _before
+// cung doc, delta ghi no guest = 0, khong adjustment/tien) cho MOI don
+// co orderDate: Core thieu order_date o gan het don (3252/3254 luc
+// 00:41 ICT 27/12), v2 suy ngay tu updated_at Core (ngay dong bo) nen
+// chi backfill don lech doc cu (442) la chua du. lech = so don orderDate
+// khac ngay updatedAt doc cu, chi de bao cao. Idempotent:
 // don da co su kien mang _web622_backfill trong outbox (bat ky trang
 // thai) thi bo qua, chay lai khong sinh them. Dung tren VPS app cu:
 //   node server/web622-backfill-order-date.mjs [ownerId] [--dry-run]
@@ -25,8 +28,8 @@ const tx = db.transaction(() => {
     scanned++;
     const orderDate = String(doc.orderDate || '').slice(0, 10);
     const updatedUtc = String(doc.updatedAt || doc.createdAt || '').slice(0, 10);
-    if (!orderDate || orderDate === updatedUtc) continue;
-    lech++;
+    if (!orderDate) continue;
+    if (orderDate !== updatedUtc) lech++;
     if (done.has(row.id)) { skipped++; continue; }
     if (!dryRun) {
       recordOutboxEvent(db, { ownerId, entity: 'order', entityId: row.id,

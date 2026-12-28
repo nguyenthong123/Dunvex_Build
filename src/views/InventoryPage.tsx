@@ -22,6 +22,7 @@ import { smartSearchMatch, calculateSearchScore } from '../utils/searchUtils';
 import { commitProductCreationWithOpening, commitProductUpdateWithAudit, resolveInventoryStockProduct } from '../services/inventoryMovementService';
 import { classifyBatchError } from '../services/actionIdempotency';
 import { PendingActionRecoveryBanner } from '../components/shared/PendingActionRecoveryBanner';
+import { inventoryValueSummary } from '../utils/inventoryValue'; // WEB-668 am kho nhan 0
 
 
 const InventoryPage = () => {
@@ -793,17 +794,11 @@ const InventoryPage = () => {
 		setCurrentPage(1);
 	};
 
-	const inventoryValue = useMemo(() => {
-		let total = 0; let missingCost = 0; let negative = 0;
-		filteredProducts.forEach((product: any) => {
-			const stock = Number(product.stock) || 0;
-			const cost = Number(product.priceImport) || 0;
-			total += stock * cost;
-			if (stock !== 0 && cost <= 0) missingCost++;
-			if (stock < 0) negative++;
-		});
-		return { total, missingCost, negative, count: filteredProducts.length };
-	}, [filteredProducts]);
+	// WEB-668: am kho gia tri nhan 0 (helper dung chung, test that).
+	const inventoryValue = useMemo(
+		() => inventoryValueSummary(filteredProducts),
+		[filteredProducts],
+	);
 
 	const formatPrice = (price: number) => {
 		return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(price);
@@ -1098,7 +1093,7 @@ const InventoryPage = () => {
 						</div>
 						<p className="text-xs font-semibold text-slate-500 dark:text-slate-400 max-w-md">
 							{inventoryValue.count} mặt hàng đang lọc, tính tồn thực tế x giá vốn (priceImport).
-							{inventoryValue.negative > 0 && ` Có ${inventoryValue.negative} mặt hàng tồn âm, đã trừ vào tổng.`}
+							{inventoryValue.negative > 0 && ` Có ${inventoryValue.negative} mặt hàng tồn âm, giá trị tính 0.`}
 							{inventoryValue.missingCost > 0 && ` Có ${inventoryValue.missingCost} mặt hàng còn tồn nhưng chưa có giá vốn, đang tính 0.`}
 						</p>
 					</div>

@@ -816,6 +816,31 @@ function mapDelivery(event, options) {
   })];
 }
 
+// WEB-649: backfill chi truong ngay. Payload Core da chup nguyen trang
+// tu Core (total/paid/items/extra giu nguyen) chi thay order_date;
+// mapOrder full doc app cu se ghi de paid/customer/total da sua o Core.
+// Bat buoc event_id 'backfill|' de cong notify Core bo qua lich su ke
+// ca don da sua (server_version>1), thieu dau thi loi giu pending.
+function mapDateOnlyBackfill(event, options, warnings, errors) {
+  const p = event.payload || {};
+  const core = p._core_payload;
+  if (!String(event.event_id).startsWith('backfill|')) {
+    errors.push(`order:${event.entity_id} backfill ngay thieu event_id backfill| chan notify, giu pending`);
+    return [];
+  }
+  if (event.op !== 'update' || !core || core.id !== String(event.entity_id)
+    || !/^\d{4}-\d{2}-\d{2}$/.test(String(core.extra_data?.order_date || ''))
+    || core.extra_data?.is_backfill !== true) {
+    errors.push(`order:${event.entity_id} backfill ngay core_payload khong hop le, giu pending`);
+    return [];
+  }
+  const base = baseVersionOf(event, options, warnings);
+  return [coreEvent(event, 'orders', event.entity_id, 'UPSERT', withBase({
+    ...core,
+    extra_data: { ...core.extra_data, is_backfill: true, source: 'backfill' },
+  }, base))];
+}
+
 /** Map 1 su kien outbox app cu -> su kien Core. Khong day mang. */
 export function mapOutboxEvent(event, options = {}) {
   const errors = [];
@@ -831,10 +856,14 @@ export function mapOutboxEvent(event, options = {}) {
       events = mapCatalog(event, options, warnings);
       break;
     case 'order':
-      events = mapOrder(event, options, warnings, false, errors);
+      events = event.payload?._web649_date_only
+        ? mapDateOnlyBackfill(event, options, warnings, errors)
+        : mapOrder(event, options, warnings, false, errors);
       break;
     case 'purchase_order':
-      events = mapOrder(event, options, warnings, true);
+      events = event.payload?._web649_date_only
+        ? mapDateOnlyBackfill(event, options, warnings, errors)
+        : mapOrder(event, options, warnings, true);
       break;
     case 'payment':
       events = mapPayment(event, options, errors);

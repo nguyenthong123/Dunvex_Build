@@ -194,14 +194,16 @@ export function sanitizePayload(value) {
  * kiện) để rollback không để lại sự kiện mồ côi và commit không mất sự kiện.
  * seq = max(seq của owner)+1 trong transaction; UNIQUE(owner_id, seq) chốt.
  */
-export function recordOutboxEvent(db, { ownerId, entity, entityId, op, payload }) {
+export function recordOutboxEvent(db, { ownerId, entity, entityId, op, payload, eventId }) {
   ensureOutboxTable(db);
   const row = db.prepare(
     `SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM "${OUTBOX_TABLE}" WHERE owner_id = ?`
   ).get(String(ownerId));
   const seq = Number(row?.maxSeq || 0) + 1;
   const event = {
-    event_id: randomUUID(),
+    // WEB-649: eventId xac dinh (backfill|...) cho backfill idempotent
+    // + cong notify Core nhan dien lich su; mac dinh van UUID ngau nhien.
+    event_id: eventId ? String(eventId) : randomUUID(),
     owner_id: String(ownerId),
     seq,
     entity,

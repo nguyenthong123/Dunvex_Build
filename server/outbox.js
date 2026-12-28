@@ -465,8 +465,11 @@ export async function runOutboxOnce(db, options = {}) {
         // WEB-622: head failed vi VERSION_REQUIRED/OCC truoc ban sua
         // rebase duoc replay 1 lan moi tick (reset attempts); van loi
         // thi exhaust lai thanh failed, khong lap vo han trong tick.
+        // WEB-654: loi receiver 5xx transient (Core SQLITE_BUSY 500 keo
+        // dai het attempts) cung replay nhu vay, khong chan FIFO vinh
+        // vien sau khi Core hoi phuc.
         const replayKey = `${ownerId}:${row.seq}`;
-        if (/VERSION/.test(String(row.last_error || ''))
+        if (/(VERSION|receiver HTTP 5\d\d)/.test(String(row.last_error || ''))
           && !versionReplayed.has(replayKey)) {
           versionReplayed.add(replayKey);
           db.prepare(`UPDATE "${OUTBOX_TABLE}" SET status = 'pending',

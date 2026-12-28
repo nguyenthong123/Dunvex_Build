@@ -206,7 +206,15 @@ function mapCatalog(event, options, warnings) {
     selling_price: num(p.selling_price, p.sellingPrice, p.price, p.priceSell),
     retail_price: num(p.retail_price, p.retailPrice, p.price, p.priceSell), 
     barcode: str(p.barcode),
-    extra_data: legacyExtra(event),
+    // WEB-650: giu category ten thang + dau stub legacyMissingProduct
+    // (core-snapshot) vao extra_data, truoc day legacyExtra lam roi ca
+    // hai nen Core/v2 khong phan biet catalog that voi stub lich su.
+    extra_data: legacyExtra(event, {
+      ...(str(p.category) ? { category: str(p.category) } : {}),
+      ...(p.legacyMissingProduct === true
+        || p.extra_data?.legacyMissingProduct === true
+        ? { legacyMissingProduct: true } : {}),
+    }),
     updated_at: str(p.updated_at, p.updatedAt, event.created_at),
     is_deleted: deleted,
   }, base))];
@@ -841,6 +849,32 @@ function mapDateOnlyBackfill(event, options, warnings, errors) {
   }, base))];
 }
 
+// WEB-650: backfill category/stub chi extra_data. Payload Core chup
+// nguyen trang san pham (ton/gia giu nguyen), bat buoc 'backfill|'
+// chan notify lich su nhu WEB-649, thieu dau thi loi giu pending.
+function mapProductBackfill(event, options, warnings, errors) {
+  const p = event.payload || {};
+  const core = p._core_payload;
+  if (!String(event.event_id).startsWith('backfill|')) {
+    errors.push(`product:${event.entity_id} backfill catalog thieu event_id backfill| chan notify, giu pending`);
+    return [];
+  }
+  const kind = core?.extra_data?._web650_backfill;
+  const patchOk = (kind === 'category' && str(core.extra_data.category))
+    || (kind === 'stub'
+      && core.extra_data.legacyMissingProduct === true);
+  if (event.op !== 'update' || !core || core.id !== String(event.entity_id)
+    || core.extra_data?.is_backfill !== true || !patchOk) {
+    errors.push(`product:${event.entity_id} backfill catalog core_payload khong hop le, giu pending`);
+    return [];
+  }
+  const base = baseVersionOf(event, options, warnings);
+  return [coreEvent(event, 'products', event.entity_id, 'UPSERT', withBase({
+    ...core,
+    extra_data: { ...core.extra_data, is_backfill: true, source: 'backfill' },
+  }, base))];
+}
+
 /** Map 1 su kien outbox app cu -> su kien Core. Khong day mang. */
 export function mapOutboxEvent(event, options = {}) {
   const errors = [];
@@ -852,8 +886,12 @@ export function mapOutboxEvent(event, options = {}) {
   switch (event.entity) {
     case 'customer':
     case 'supplier':
-    case 'product':
       events = mapCatalog(event, options, warnings);
+      break;
+    case 'product':
+      events = event.payload?._web650_product_only
+        ? mapProductBackfill(event, options, warnings, errors)
+        : mapCatalog(event, options, warnings);
       break;
     case 'order':
       events = event.payload?._web649_date_only
